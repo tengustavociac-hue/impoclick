@@ -1328,11 +1328,11 @@
     const catalogoCache = new Map();
     let abaAberta = null;
 
-    async function buscarCatalogo(produtoId) {
+    async function buscarCatalogo(produtoId, itemIdAtual) {
         if (catalogoCache.has(produtoId)) return catalogoCache.get(produtoId);
         const resposta = await new Promise((resolve) => {
             try {
-                chrome.runtime.sendMessage({ type: 'GET_CATALOGO', productId: produtoId }, (r) => {
+                chrome.runtime.sendMessage({ type: 'GET_CATALOGO', productId: produtoId, itemId: itemIdAtual }, (r) => {
                     if (chrome.runtime.lastError) resolve({ error: 'sem_conexao' });
                     else resolve(r || { error: 'sem_resposta' });
                 });
@@ -1591,7 +1591,9 @@
             +         '<th class="impo-m-num">Fatia</th>'
             +         '<th>Anúncio</th><th>Reputação</th><th>Frete</th>'
             +       '</tr></thead>'
-            +       '<tbody>' + (linhas || '<tr><td colspan="9">Nenhum concorrente encontrado.</td></tr>') + '</tbody>'
+            +       '<tbody>' + (linhas || '<tr><td colspan="9">' + (dados.concorrentesIndisponiveis
+                        ? 'O Mercado Livre bloqueou o acesso à lista completa de concorrentes deste catálogo (restrição deles, não do Impoclick). A aba "Líder do catálogo" continua funcionando normalmente.'
+                        : 'Nenhum concorrente encontrado.') + '</td></tr>') + '</tbody>'
             +     '</table>'
             +   '</div>'
             +   '<footer class="impo-m-rodape">'
@@ -1613,8 +1615,12 @@
         // mesmo que a página mostra em "Vendido por". Não é o mesmo que ganhar
         // a caixa de compra, e o rótulo diz isso: continua sendo fato observado,
         // não dedução a partir do preço.
+        // dados.exibidoAtual vem de uma busca direta no anúncio exibido
+        // (mlFetch /items/{id}), feita pelo backend — funciona mesmo quando o
+        // Mercado Livre bloqueia a lista de concorrentes (concorrentesIndisponiveis).
+        // Só caímos na busca na lista como fallback para respostas antigas em cache.
         const exibido = !g
-            ? (dados.concorrentes || []).find((c) => c.itemId === extractItemId())
+            ? (dados.exibidoAtual || (dados.concorrentes || []).find((c) => c.itemId === extractItemId()))
             : null;
 
         if (!g && !exibido) {
@@ -1693,7 +1699,7 @@
         const produtoId = idCatalogoDaPagina();
         if (!produtoId) return;
 
-        const r = await buscarCatalogo(produtoId);
+        const r = await buscarCatalogo(produtoId, extractItemId());
         if (r.error === 'not_logged_in') {
             corpo.innerHTML = '<p class="impo-cat-vazio">Entre na sua conta Impoclick pela extensão para ver os concorrentes.</p>';
             return;

@@ -548,12 +548,13 @@ async function getAnalise(itemId) {
 // Vai pelo backend e não direto na API do ML porque a consulta precisa do token
 // OAuth do vendedor, que vive no servidor. O endpoint devolve a lista já
 // ordenada por preço e com o vendedor resolvido em nome, UF e reputação.
-async function getCatalogo(productId) {
+async function getCatalogo(productId, itemId) {
     const headers = await getAuthHeaders();
     if (!headers) return { error: motivoDaFalha() };
 
+    const qsItemId = itemId ? `&item_id=${encodeURIComponent(itemId)}` : '';
     const { resp, data } = await pedirJson(
-        `${IMPOCLICK_API}/ml-market?action=catalogo&product_id=${encodeURIComponent(productId)}`,
+        `${IMPOCLICK_API}/ml-market?action=catalogo&product_id=${encodeURIComponent(productId)}${qsItemId}`,
         { headers }
     );
     if (!resp.ok) {
@@ -604,7 +605,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 sendResponse(await getVisitas(message.itemId));
                 break;
             case 'GET_CATALOGO':
-                sendResponse(await getCatalogo(message.productId));
+                sendResponse(await getCatalogo(message.productId, message.itemId));
                 break;
             case 'GET_ANALISE':
                 sendResponse(await getAnalise(message.itemId));

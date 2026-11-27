@@ -916,6 +916,8 @@ async function handleCatalogo(req, res, userId) {
     if (!/^MLB\d+$/.test(produtoId)) {
         return res.status(400).json({ error: 'Parâmetro product_id inválido. Use o id do catálogo (MLB seguido de números).' });
     }
+    const itemIdAtualRaw = String(req.query.item_id || '').trim().toUpperCase();
+    const itemIdAtual = /^MLB\d+$/.test(itemIdAtualRaw) ? itemIdAtualRaw : null;
 
     const [respItens, respProduto] = await Promise.all([
         mlFetch(userId, `/products/${produtoId}/items`),
@@ -941,6 +943,58 @@ async function handleCatalogo(req, res, userId) {
 
     const produto = respProduto.ok ? await respProduto.json() : {};
     const ganhador = produto.buy_box_winner || null;
+
+    // Catálogo "tradicional" (sem buy_box_winner): a tela quer mostrar os
+    // dados do anúncio que a própria página está exibindo (o `wid`/item id
+    // lido no DOM). Antes isso só vinha da lista de concorrentes — mas essa
+    // lista é o endpoint que o PolicyAgent pode bloquear (ver acima), o que
+    // deixava o "Líder do catálogo" quebrado junto. Buscando o item direto
+    // em /items/{id} (endpoint oficial, nunca visto bloqueado) resolve os
+    // dois casos: concorrentes indisponível E catálogo sem ganhador oficial.
+    let exibidoAtual = null;
+    if (!ganhador && itemIdAtual && !resultados.find((r) => r.item_id === itemIdAtual)) {
+        try {
+            const respItemAtual = await mlFetch(userId, `/items/${itemIdAtual}`);
+            if (respItemAtual.ok) {
+                const item = await respItemAtual.json();
+                let nomeVendedor = null;
+                let ufVendedor = null;
+                let reputacaoVendedor = null;
+                let nivelVendedor = null;
+                if (item.seller_id) {
+                    try {
+                        const respVendedor = await mlFetch(userId, `/users/${item.seller_id}`);
+                        if (respVendedor.ok) {
+                            const u = await respVendedor.json();
+                            nomeVendedor = u.nickname || null;
+                            ufVendedor = (u.address && u.address.state) ? String(u.address.state).replace(/^BR-/, '') : null;
+                            reputacaoVendedor = u.seller_reputation ? u.seller_reputation.level_id : null;
+                            nivelVendedor = u.seller_reputation ? u.seller_reputation.power_seller_status : null;
+                        }
+                    } catch (e) {
+                        // Sem perfil legível: segue sem nome/reputação do vendedor.
+                    }
+                }
+                exibidoAtual = {
+                    itemId: item.id,
+                    vendedorId: item.seller_id || null,
+                    vendedor: nomeVendedor || (item.seller_id ? ('Vendedor ' + item.seller_id) : null),
+                    uf: ufVendedor,
+                    preco: item.price,
+                    envio: (item.shipping && item.shipping.logistic_type) || null,
+                    freteGratis: !!(item.shipping && item.shipping.free_shipping),
+                    condicao: item.condition,
+                    tipoAnuncio: item.listing_type_id === 'gold_pro' ? 'Premium'
+                        : (item.listing_type_id === 'gold_special' ? 'Clássico' : item.listing_type_id),
+                    lojaOficial: !!item.official_store_id,
+                    reputacao: reputacaoVendedor,
+                    nivel: nivelVendedor,
+                };
+            }
+        } catch (e) {
+            // Sem sorte: a tela cai no aviso "não consegui identificar o anúncio".
+        }
+    }
 
     // Um GET por vendedor, sem repetir: numa disputa é comum o mesmo vendedor
     // ter mais de um anúncio no catálogo.
@@ -1030,6 +1084,7 @@ async function handleCatalogo(req, res, userId) {
             tipoAnuncio: ganhador.listing_type_id === 'gold_pro' ? 'Premium'
                 : (ganhador.listing_type_id === 'gold_special' ? 'Clássico' : ganhador.listing_type_id),
         } : null,
+        exibidoAtual,
         janelaVisitasDias: JANELA_VISITAS,
         totalVisitasCatalogo: totalVisitas || null,
         total: concorrentes.length,
