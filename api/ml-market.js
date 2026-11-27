@@ -922,15 +922,25 @@ async function handleCatalogo(req, res, userId) {
         mlFetch(userId, `/products/${produtoId}`),
     ]);
 
+    // /products/{id}/items é o único jeito de listar TODOS os concorrentes
+    // (não documentado — ver comentário acima), e o Mercado Livre pode
+    // recusá-lo via PolicyAgent (visto em produção em 26/11/2026:
+    // PA_UNAUTHORIZED_RESULT_FROM_POLICIES) mesmo com o token certo. Quando
+    // isso acontece, a lista de concorrentes fica indisponível, mas
+    // /products/{id} (oficial) continua valendo — então ainda dá para
+    // mostrar o "Líder do catálogo" em vez de falhar a tela inteira.
+    let concorrentesIndisponiveis = false;
+    let resultados = [];
     if (!respItens.ok) {
-        return res.status(respItens.status).json({ error: 'Não foi possível ler os concorrentes deste catálogo.' });
+        console.error(`[catalogo-diag] /products/${produtoId}/items HTTP ${respItens.status}: ${await respItens.text()}`);
+        concorrentesIndisponiveis = true;
+    } else {
+        const dadosItens = await respItens.json();
+        resultados = Array.isArray(dadosItens.results) ? dadosItens.results : [];
     }
 
-    const dadosItens = await respItens.json();
     const produto = respProduto.ok ? await respProduto.json() : {};
     const ganhador = produto.buy_box_winner || null;
-
-    const resultados = Array.isArray(dadosItens.results) ? dadosItens.results : [];
 
     // Um GET por vendedor, sem repetir: numa disputa é comum o mesmo vendedor
     // ter mais de um anúncio no catálogo.
@@ -1000,6 +1010,10 @@ async function handleCatalogo(req, res, userId) {
     return res.status(200).json({
         produtoId,
         nome: produto.name || null,
+        // O Mercado Livre bloqueou o acesso à lista completa de concorrentes
+        // (ver comentário acima); a tela deve avisar isso em vez de mostrar
+        // "0 concorrentes" como se o catálogo estivesse vazio.
+        concorrentesIndisponiveis,
         // Explícito de propósito: em página de catálogo "tradicional" o MP não
         // declara ganhador, e inventar um a partir da ordem da lista seria
         // apresentar palpite como fato.
@@ -1453,6 +1467,13 @@ async function handleResumo(req, res, userId) {
 
 
 module.exports = async (req, res) => {
+    // Sem isso a Vercel gera ETag e responde 304 em GETs repetidos com os
+    // mesmos headers — e como 304 vem com corpo vazio, a extensão (e o
+    // painel da Shopee) liam isso como falha e mostravam "não foi possível
+    // ler" mesmo com a conexão funcionando. Mesmo conserto já aplicado em
+    // ml-status.js e ml-reviews.js.
+    res.setHeader('Cache-Control', 'no-store');
+
     const userId = await requireAccess(req, res);
     if (!userId) return;
 

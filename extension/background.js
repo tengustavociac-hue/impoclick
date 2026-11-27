@@ -22,7 +22,10 @@ const SEM_REDE = 'Sem conexão. Verifique a internet e tente de novo.';
 // cada chamador seguir com a verificação que já fazia.
 async function pedirJson(url, opcoes) {
     try {
-        const resp = await fetch(url, opcoes);
+        // cache: 'no-store' como reforço do lado do cliente — o servidor já
+        // manda Cache-Control: no-store, mas isso evita qualquer 304 de
+        // corpo vazio que algum fetch antigo (ou proxy no meio) ainda tente.
+        const resp = await fetch(url, { ...opcoes, cache: 'no-store' });
         const data = await resp.json().catch(() => ({}));
         return { resp, data, semRede: false };
     } catch (e) {
