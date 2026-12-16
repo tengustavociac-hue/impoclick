@@ -1,4 +1,4 @@
-const { mlFetch, requireAccess, itemsMultiget } = require('./_ml-helper');
+const { mlFetch, requireAccess, itemsMultiget, supabaseAdmin } = require('./_ml-helper');
 const { metricasDoItem } = require('./_ads-painel');
 const { shopeeFetch } = require('./_shopee-helper');
 
@@ -996,36 +996,63 @@ async function handleCatalogo(req, res, userId) {
     // /items/{id}/price_to_win devolve se ESTE anúncio (do vendedor logado)
     // está ganhando, por quanto, o preço exato pra ganhar, o que o líder tem
     // de vantagem (boosts) e por que não está ganhando (reason). Só funciona
-    // para um anúncio do próprio vendedor autenticado — por isso só tentamos
-    // quando a lista bloqueou e sabemos qual item a página está exibindo.
+    // para um anúncio do próprio vendedor autenticado.
+    //
+    // itemIdAtual (o `wid`/pdp_filters da URL) é o que o ML ESCOLHEU exibir
+    // nessa visita à página do catálogo — na maioria das vezes é o de OUTRO
+    // vendedor, não o do usuário logado. Por isso primeiro tentamos achar o
+    // anúncio do PRÓPRIO usuário para este catalog_product_id em
+    // ml_catalog_status (já mantido pelo cron de monitoramento, a cada 15min
+    // — ver checkCatalogCompetition em ml-reviews.js), e só usamos
+    // itemIdAtual como segunda tentativa.
     let precoParaGanhar = null;
-    if (concorrentesIndisponiveis && itemIdAtual) {
-        try {
-            const respPTW = await mlFetch(userId, `/items/${itemIdAtual}/price_to_win?version=v2`);
-            if (respPTW.ok) {
-                const ptw = await respPTW.json();
-                precoParaGanhar = {
-                    itemId: ptw.item_id,
-                    precoAtual: ptw.current_price ?? null,
-                    moeda: ptw.currency_id || null,
-                    precoParaGanhar: ptw.price_to_win ?? null,
-                    status: ptw.status || null,
-                    visitShare: ptw.visit_share || null,
-                    concorrentesCompartilhandoPrimeiro: ptw.competitors_sharing_first_place ?? null,
-                    motivos: Array.isArray(ptw.reason) ? ptw.reason : [],
-                    boosts: Array.isArray(ptw.boosts) ? ptw.boosts : [],
-                    ganhador: ptw.winner ? {
-                        itemId: ptw.winner.item_id,
-                        preco: ptw.winner.price ?? null,
-                        moeda: ptw.winner.currency_id || null,
-                        boosts: Array.isArray(ptw.winner.boosts) ? ptw.winner.boosts : [],
-                    } : null,
-                };
+    if (concorrentesIndisponiveis) {
+        let itemIdDoVendedor = null;
+        if (supabaseAdmin) {
+            try {
+                const { data } = await supabaseAdmin
+                    .from('ml_catalog_status')
+                    .select('ml_item_id')
+                    .eq('user_id', userId)
+                    .eq('catalog_product_id', produtoId)
+                    .limit(1)
+                    .maybeSingle();
+                itemIdDoVendedor = data ? data.ml_item_id : null;
+            } catch (e) {
+                // Sem registro: segue para a segunda tentativa.
             }
-            // 403/404 aqui normalmente é só "este anúncio não é seu" (a página
-            // pode estar exibindo o anúncio de outro vendedor) — não é erro.
-        } catch (e) {
-            // Sem sorte: a tela mantém só o aviso de bloqueio.
+        }
+        const candidatos = [...new Set([itemIdDoVendedor, itemIdAtual].filter(Boolean))];
+        for (const idTeste of candidatos) {
+            try {
+                const respPTW = await mlFetch(userId, `/items/${idTeste}/price_to_win?version=v2`);
+                if (respPTW.ok) {
+                    const ptw = await respPTW.json();
+                    precoParaGanhar = {
+                        itemId: ptw.item_id,
+                        precoAtual: ptw.current_price ?? null,
+                        moeda: ptw.currency_id || null,
+                        precoParaGanhar: ptw.price_to_win ?? null,
+                        status: ptw.status || null,
+                        visitShare: ptw.visit_share || null,
+                        concorrentesCompartilhandoPrimeiro: ptw.competitors_sharing_first_place ?? null,
+                        motivos: Array.isArray(ptw.reason) ? ptw.reason : [],
+                        boosts: Array.isArray(ptw.boosts) ? ptw.boosts : [],
+                        ganhador: ptw.winner ? {
+                            itemId: ptw.winner.item_id,
+                            preco: ptw.winner.price ?? null,
+                            moeda: ptw.winner.currency_id || null,
+                            boosts: Array.isArray(ptw.winner.boosts) ? ptw.winner.boosts : [],
+                        } : null,
+                    };
+                    break; // achou — não precisa testar o próximo candidato
+                }
+                // 403/404 aqui normalmente é só "este anúncio não é seu" (a
+                // página pode estar exibindo o anúncio de outro vendedor) —
+                // segue para o próximo candidato em vez de logar como erro.
+            } catch (e) {
+                // Sem sorte com este candidato: tenta o próximo.
+            }
         }
     }
 
