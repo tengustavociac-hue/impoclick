@@ -119,6 +119,10 @@ async function handleAmazonPedidos(req, res, userId) {
 // serviço...); somamos aqui só as tarifas por item vendido (ItemFeeList, a
 // comissão + tarifa de armazenagem/logística do pedido) e devolvemos também o
 // payload bruto, para o que ainda não cobrimos não ficar escondido.
+//
+// O valor do dinheiro vem em `CurrencyAmount` (não `Amount` — testado contra
+// um pedido real: a chamada respondia 200 e `taxasCobradas` sempre dava 0
+// porque o campo lido não existia na resposta).
 async function handleAmazonFinancas(req, res, userId) {
     const orderId = req.query.orderId;
     if (!orderId) return res.status(400).json({ error: 'Parâmetro orderId é obrigatório.' });
@@ -134,8 +138,8 @@ async function handleAmazonFinancas(req, res, userId) {
     (eventos.ShipmentEventList || []).forEach((shipment) => {
         (shipment.ShipmentItemList || []).forEach((item) => {
             (item.ItemFeeList || []).forEach((fee) => {
-                if (fee.FeeAmount && typeof fee.FeeAmount.Amount !== 'undefined') {
-                    taxas += Math.abs(Number(fee.FeeAmount.Amount) || 0);
+                if (fee.FeeAmount && typeof fee.FeeAmount.CurrencyAmount !== 'undefined') {
+                    taxas += Math.abs(Number(fee.FeeAmount.CurrencyAmount) || 0);
                     moeda = moeda || fee.FeeAmount.CurrencyCode;
                 }
             });
@@ -145,14 +149,137 @@ async function handleAmazonFinancas(req, res, userId) {
     res.json({ orderId, taxasCobradas: taxas, moeda, bruto: eventos });
 }
 
+// Limites pra caber nos 60s da function (maxDuration no fim do arquivo) e não
+// estourar o rate limit da Finances API: cada pedido custa uma chamada a
+// financialEvents, igual ao "Ver taxas" — só que repetida pra todos os
+// pedidos recentes de uma vez, em vez de um por clique.
+//
+// getFinancialEventsForOrder aceita rajada de ~30 e depois libera só 0,5
+// req/s — rodar em paralelo (testado com 4 workers) só faz a rajada acabar
+// mais rápido e o resto virar 429 (30% dos pedidos falhando, visto em
+// produção). Sequencial, com pausa entre chamadas e um orçamento de TEMPO em
+// vez de contagem fixa, aproveita melhor os 60s disponíveis.
+const AMAZON_MARGEM_PEDIDOS_LIMITE = 300;
+const AMAZON_MARGEM_ORCAMENTO_MS = 35000; // sobra ~25s de folga para o resto da function
+const AMAZON_MARGEM_PAUSA_MS = 1100; // ~0,9 req/s de regime, abaixo do 1 req/s de rajada mas sem desperdiçar tempo
+
+// Lista os pedidos elegíveis (enviados) dos últimos N dias, seguindo o
+// NextToken internamente até o limite — diferente de handleAmazonPedidos, que
+// devolve uma página por vez pra tela de pedidos paginar.
+async function listarPedidosEnviados(userId, createdAfter, limite) {
+    const pedidos = [];
+    let nextToken = null;
+    do {
+        const params = new URLSearchParams({ MarketplaceIds: AMAZON_MARKETPLACE_ID });
+        if (nextToken) params.set('NextToken', nextToken);
+        else params.set('CreatedAfter', createdAfter);
+        const resp = await amazonFetch(userId, `/orders/v0/orders?${params.toString()}`);
+        if (!resp.ok) break;
+        const data = await resp.json();
+        const payload = data.payload || {};
+        pedidos.push(...(payload.Orders || []));
+        nextToken = payload.NextToken || null;
+    } while (nextToken && pedidos.length < limite);
+    // Só pedido que já foi de fato despachado tem ItemFeeList fechado na
+    // Finances API — "Pending"/"Unshipped" ainda não geraram o evento de
+    // embarque, e contar venda sem taxa puxaria a margem pra cima à toa.
+    return pedidos
+        .filter((o) => o.OrderStatus === 'Shipped' || o.OrderStatus === 'PartiallyShipped')
+        .slice(0, limite);
+}
+
+// Margem por SKU dos últimos 30 dias: agrega preço e taxas REAIS de cada
+// pedido (mesma Finances API do "Ver taxas", por item em vez de por pedido).
+// Não existe um jeito de estimar a taxa de um anúncio sem venda — a API que
+// faria isso (Product Fees API, getMyFeesEstimateForSKU) exige o escopo
+// "Precificação", que não foi pedido no registro do app (ver
+// api/_amazon-helper.js e a memória do projeto) — por isso só cobre quem já
+// vendeu no período.
+const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function handleAmazonMargem(req, res, userId) {
+    const createdAfter = req.query.createdAfter || new Date(Date.now() - 30 * 86400000).toISOString();
+    const pedidos = await listarPedidosEnviados(userId, createdAfter, AMAZON_MARGEM_PEDIDOS_LIMITE);
+
+    const porSku = {};
+    let pedidosComErro = 0;
+    let pedidosProcessados = 0;
+    let cortadoPorTempo = false;
+    const inicio = Date.now();
+
+    for (const pedido of pedidos) {
+        if (Date.now() - inicio > AMAZON_MARGEM_ORCAMENTO_MS) { cortadoPorTempo = true; break; }
+        try {
+            let resp = await amazonFetch(userId, `/finances/v0/orders/${encodeURIComponent(pedido.AmazonOrderId)}/financialEvents`);
+            // Rajada (~30 chamadas) esgotada: espera e tenta mais uma vez em vez
+            // de descartar o pedido de cara — 429 aqui é esperado em contas com
+            // muito volume, não um erro de verdade.
+            if (resp.status === 429) {
+                await esperar(AMAZON_MARGEM_PAUSA_MS);
+                resp = await amazonFetch(userId, `/finances/v0/orders/${encodeURIComponent(pedido.AmazonOrderId)}/financialEvents`);
+            }
+            if (!resp.ok) { pedidosComErro++; continue; }
+            pedidosProcessados++;
+            const data = await resp.json();
+            const shipments = (data.payload && data.payload.FinancialEvents && data.payload.FinancialEvents.ShipmentEventList) || [];
+            shipments.forEach((shipment) => {
+                (shipment.ShipmentItemList || []).forEach((item) => {
+                    const sku = item.SellerSKU;
+                    if (!sku) return;
+                    const qtd = Number(item.QuantityShipped) || 1;
+                    // "Principal" é o preço do item vendido, sem frete nem
+                    // imposto cobrado do comprador — os outros ChargeType
+                    // (Tax, ShippingCharge...) não são receita do vendedor.
+                    const receitaItem = (item.ItemChargeList || [])
+                        .filter((c) => c.ChargeType === 'Principal')
+                        .reduce((soma, c) => soma + (Number(c.ChargeAmount && c.ChargeAmount.CurrencyAmount) || 0), 0);
+                    let taxasItem = 0;
+                    let moeda = null;
+                    (item.ItemFeeList || []).forEach((fee) => {
+                        if (fee.FeeAmount && typeof fee.FeeAmount.CurrencyAmount !== 'undefined') {
+                            taxasItem += Math.abs(Number(fee.FeeAmount.CurrencyAmount) || 0);
+                            moeda = moeda || fee.FeeAmount.CurrencyCode;
+                        }
+                    });
+                    if (!porSku[sku]) porSku[sku] = { sku, unidades: 0, receita: 0, taxas: 0, moeda: null, pedidos: 0 };
+                    porSku[sku].unidades += qtd;
+                    porSku[sku].receita += receitaItem;
+                    porSku[sku].taxas += taxasItem;
+                    porSku[sku].moeda = porSku[sku].moeda || moeda;
+                    porSku[sku].pedidos += 1;
+                });
+            });
+        } catch (e) {
+            pedidosComErro++;
+        }
+    }
+
+    const itens = Object.values(porSku)
+        .map((it) => ({
+            sku: it.sku,
+            unidades: it.unidades,
+            precoMedioUn: it.unidades > 0 ? it.receita / it.unidades : null,
+            taxaMediaUn: it.unidades > 0 ? it.taxas / it.unidades : null,
+            moeda: it.moeda,
+            pedidos: it.pedidos,
+        }))
+        .sort((a, b) => b.unidades - a.unidades);
+
+    res.json({
+        itens, pedidosAnalisados: pedidosProcessados, pedidosComErro,
+        cortado: cortadoPorTempo || pedidos.length >= AMAZON_MARGEM_PEDIDOS_LIMITE,
+    });
+}
+
 async function tratarAmazon(req, res) {
     if (req.method === 'POST') return await disconnectAmazon(req, res);
 
-    if (req.query.action === 'pedidos' || req.query.action === 'financas') {
+    if (req.query.action === 'pedidos' || req.query.action === 'financas' || req.query.action === 'margem') {
         const userId = await requireAccess(req, res);
         if (!userId) return;
         try {
             if (req.query.action === 'pedidos') return await handleAmazonPedidos(req, res, userId);
+            if (req.query.action === 'margem') return await handleAmazonMargem(req, res, userId);
             return await handleAmazonFinancas(req, res, userId);
         } catch (err) {
             return res.status(500).json({ error: err.message });

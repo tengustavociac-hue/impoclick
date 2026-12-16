@@ -17,7 +17,7 @@
  * Produtos/catálogo da Amazon (fora de anúncios) ficam de fora por enquanto —
  * a SP-API exige um fluxo assíncrono de relatório pra listar anúncios.
  */
-import { Card, Badge, Button, Alert, EmptyState, DataTable, h } from './design-system/components/index.js';
+import { Card, Badge, Button, Alert, EmptyState, DataTable, Input, h } from './design-system/components/index.js';
 
 /**
  * @typedef {{ id: string, status: string, criadoEm: string, atualizadoEm: string,
@@ -28,6 +28,11 @@ import { Card, Badge, Button, Alert, EmptyState, DataTable, h } from './design-s
  * @typedef {{ asin: string, sku: string | null, campaign_id: string, campaign_name: string | null,
  *   impressoes: number, cliques: number, gasto: number, vendas_atribuidas: number,
  *   pedidos_atribuidos: number, periodo_inicio: string, periodo_fim: string }} ProdutoAnunciado
+ */
+
+/**
+ * @typedef {{ sku: string, unidades: number, precoMedioUn: number | null,
+ *   taxaMediaUn: number | null, moeda: string | null, pedidos: number }} ItemMargem
  */
 
 const estado = {
@@ -50,6 +55,21 @@ const estado = {
     /** @type {string | null} */
     erro: null,
   },
+  margem: {
+    carregando: false,
+    carregouUmaVez: false,
+    /** @type {ItemMargem[]} */
+    itens: [],
+    pedidosAnalisados: 0,
+    pedidosComErro: 0,
+    cortado: false,
+    /** @type {string | null} */
+    erro: null,
+  },
+  /** @type {Record<string, number>} Custo cadastrado por SKU — mesma tabela ml_item_costs do ML/Patrocinados, chave prefixada "amz:" pra não colidir com um MLB. */
+  custos: {},
+  impostoPct: 0,
+  custosCarregados: false,
 };
 
 /** @param {string} path @param {number} [timeoutMs] */
@@ -142,6 +162,62 @@ async function buscarProdutosAds() {
   }
   estado.ads.erro = null;
   estado.ads.produtos = r.produtos || [];
+  desenhar();
+}
+
+// Prefixo pra reaproveitar a mesma tabela ml_item_costs do Mercado Livre
+// (Catálogos/Patrocinados) sem um SKU da Amazon colidir com um id MLB —
+// ver AGENTS.md: "Custo do produto e imposto são compartilhados entre telas".
+const CHAVE_CUSTO = (/** @type {string} */ sku) => 'amz:' + sku;
+
+/** @param {string} texto */
+function lerNumero(texto) {
+  const v = Number(String(texto).replace(/\./g, '').replace(',', '.'));
+  return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+async function buscarCustos() {
+  const db = /** @type {any} */ (window).db;
+  if (!db || typeof db.getAdsMargemDados !== 'function') return;
+  const r = await db.getAdsMargemDados();
+  if (r.erro) return;
+  estado.custos = r.dados.custos || {};
+  if (r.dados.impostoPct != null) estado.impostoPct = r.dados.impostoPct;
+  estado.custosCarregados = true;
+}
+
+/** @param {string} sku @param {string} texto */
+async function salvarCusto(sku, texto) {
+  const chave = CHAVE_CUSTO(sku);
+  const valor = String(texto).trim() === '' ? null : lerNumero(texto);
+  if (valor == null && String(texto).trim() !== '') return;
+  if (valor == null) delete estado.custos[chave]; else estado.custos[chave] = valor;
+  desenhar();
+  const db = /** @type {any} */ (window).db;
+  if (db && typeof db.saveItemCost === 'function') await db.saveItemCost(chave, valor);
+}
+
+async function buscarMargem() {
+  if (!estado.custosCarregados) await buscarCustos();
+  estado.margem.carregando = true;
+  estado.margem.erro = null;
+  desenhar();
+
+  // Pode levar até ~35s: a Amazon libera só ~0,5 req/s na Finances API e cada
+  // pedido dos últimos 30 dias custa uma chamada (ver api/ml-status.js,
+  // handleAmazonMargem) — por isso o timeout aqui é bem maior que o resto da tela.
+  const r = await amazonApiFetch('/api/ml-status?provider=amazon&action=margem', 50000);
+  estado.margem.carregando = false;
+  estado.margem.carregouUmaVez = true;
+  if (!r) {
+    estado.margem.erro = 'Não foi possível calcular a margem agora. Tente de novo em instantes.';
+    desenhar();
+    return;
+  }
+  estado.margem.itens = r.itens || [];
+  estado.margem.pedidosAnalisados = r.pedidosAnalisados || 0;
+  estado.margem.pedidosComErro = r.pedidosComErro || 0;
+  estado.margem.cortado = !!r.cortado;
   desenhar();
 }
 
@@ -309,8 +385,103 @@ function blocoAnuncios() {
   });
 }
 
+// Preço médio, taxa média (ambos reais, de vendas de verdade), imposto sobre
+// a venda e custo do produto digitado — o que sobra por unidade. Mesma conta
+// do Catálogos → Calcular margem do Mercado Livre, com taxaMediaUn no lugar
+// de comissão+frete (na Amazon os dois já vêm somados em ItemFeeList).
+/** @param {ItemMargem} it */
+function contaMargemItem(it) {
+  const custoUn = estado.custos[CHAVE_CUSTO(it.sku)];
+  if (it.taxaMediaUn == null || custoUn == null || !(it.precoMedioUn > 0)) return null;
+  const imposto = it.precoMedioUn * (estado.impostoPct / 100);
+  const lucroUn = it.precoMedioUn - it.taxaMediaUn - imposto - custoUn;
+  return { lucroUn, lucroPct: lucroUn / it.precoMedioUn, imposto };
+}
+
+/** @param {ItemMargem} it */
+function celulaCustoMargem(it) {
+  const custoUn = estado.custos[CHAVE_CUSTO(it.sku)];
+  const campoCusto = Input({
+    type: 'text',
+    placeholder: 'Digite o custo',
+    value: custoUn != null ? num(custoUn) : '',
+    attrs: { inputmode: 'decimal', 'aria-label': 'Custo do produto, em reais, de ' + it.sku },
+    on: {
+      change: (e) => salvarCusto(it.sku, /** @type {HTMLInputElement} */ (e.target).value),
+      keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
+    },
+  });
+
+  if (it.taxaMediaUn == null) {
+    return h('div', {}, campoCusto, h('span', { style: { color: 'var(--text-muted)', fontSize: '0.8rem' } }, 'Sem taxa calculada'));
+  }
+  const c = contaMargemItem(it);
+  if (!c) return h('div', {}, campoCusto, h('span', { style: { color: 'var(--text-muted)', fontSize: '0.8rem' } }, 'Digite o custo para ver a margem'));
+  const lucro = c.lucroUn >= 0;
+  return h('div', {}, campoCusto,
+    h('strong', { style: { color: lucro ? 'var(--success)' : 'var(--danger)', fontSize: '0.85rem' } },
+      `${lucro ? 'Lucro' : 'Prejuízo'}: ${dinheiro(Math.abs(c.lucroUn), it.moeda)} (${(c.lucroPct * 100).toFixed(1)}%)`));
+}
+
+function blocoMargem() {
+  const m = estado.margem;
+  const imposto = Input({
+    label: 'Imposto sobre a venda (%)',
+    type: 'text',
+    value: num(estado.impostoPct),
+    attrs: { inputmode: 'decimal' },
+    hint: 'Mesmo valor usado no Catálogos e no Patrocinados do Mercado Livre.',
+    on: {
+      change: async (e) => {
+        const v = lerNumero(/** @type {HTMLInputElement} */ (e.target).value);
+        if (v == null || v >= 100) return;
+        estado.impostoPct = v;
+        desenhar();
+        const db = /** @type {any} */ (window).db;
+        if (db && typeof db.saveAdsTax === 'function') await db.saveAdsTax(v);
+      },
+    },
+  });
+
+  const corpo = !m.carregouUmaVez
+    ? h('div', {},
+        h('p', { style: { color: 'var(--text-muted)' } },
+          'Soma o preço e as taxas reais de cada venda dos últimos 30 dias (Finances API) e agrupa por SKU — cobre só quem já vendeu nesse período, não o catálogo inteiro. Pode levar até meio minuto: a Amazon libera essas consultas devagar.'),
+        Button({ variant: 'primary', children: 'Calcular margem', disabled: m.carregando, on: { click: () => buscarMargem() } }))
+    : m.carregando
+      ? h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando… pode levar até meio minuto.')
+      : m.erro
+        ? h('div', {}, Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
+            Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } }))
+        : !m.itens.length
+          ? EmptyState({ icon: 'calculate', title: 'Nenhuma venda com SKU nos últimos 30 dias', children: 'Sem vendas recentes não há preço nem taxa real pra calcular.' })
+          : h('div', {},
+              h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } },
+                `${m.pedidosAnalisados} pedido(s) analisado(s)` + (m.pedidosComErro ? `, ${m.pedidosComErro} com erro` : '')
+                + (m.cortado ? ' — ainda há mais pedidos no período; calcule de novo para ir completando.' : '.')),
+              imposto,
+              DataTable({
+                columns: [
+                  { key: 'sku', label: 'SKU', primary: true },
+                  { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
+                  { key: 'taxa', label: 'Taxa Amazon (média)', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.taxaMediaUn, it.moeda) },
+                  { key: 'unidades', label: 'Unidades (30d)', align: 'right', render: (/** @type {ItemMargem} */ it) => String(it.unidades) },
+                  { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
+                ],
+                rows: m.itens,
+              }),
+              h('div', { style: { marginTop: '0.75rem' } },
+                Button({ variant: 'outline', size: 'sm', children: 'Recalcular', disabled: m.carregando, on: { click: () => buscarMargem() } })));
+
+  return Card({
+    eyebrow: 'Amazon · Finances API',
+    title: 'Margem por produto (últimos 30 dias)',
+    children: corpo,
+  });
+}
+
 function tela() {
-  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoAnuncios());
+  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoAnuncios(), blocoMargem());
 }
 
 function desenhar() {
