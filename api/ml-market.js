@@ -1,4 +1,4 @@
-const { mlFetch, requireAccess } = require('./_ml-helper');
+const { mlFetch, requireAccess, itemsMultiget } = require('./_ml-helper');
 const { metricasDoItem } = require('./_ads-painel');
 const { shopeeFetch } = require('./_shopee-helper');
 
@@ -802,20 +802,13 @@ async function handleDates(req, res, userId) {
     if (ids.length === 0) return res.status(400).json({ error: 'Parâmetro ids é obrigatório.' });
 
     const datas = {};
-    // 20 por chamada é o limite do multiget.
-    for (let i = 0; i < ids.length; i += 20) {
-        const lote = ids.slice(i, i + 20);
-        const resp = await mlFetch(userId, `/items?ids=${lote.join(',')}&attributes=id,date_created,catalog_listing`);
-        if (!resp.ok) continue;
-
-        const linhas = await resp.json().catch(() => []);
-        for (const linha of Array.isArray(linhas) ? linhas : []) {
-            if (linha.code === 200 && linha.body && linha.body.date_created) {
-                datas[linha.body.id] = {
-                    criadoEm: linha.body.date_created,
-                    catalogo: !!linha.body.catalog_listing,
-                };
-            }
+    const linhas = await itemsMultiget(userId, ids, 'id,date_created,catalog_listing');
+    for (const linha of linhas) {
+        if (linha.code === 200 && linha.body && linha.body.date_created) {
+            datas[linha.body.id] = {
+                criadoEm: linha.body.date_created,
+                catalogo: !!linha.body.catalog_listing,
+            };
         }
     }
 
@@ -1265,7 +1258,7 @@ async function detalheDosItens(userId, ids, de, ate, dias) {
         // com "unknown date format" (visto em produção em 16/12/2026) — só
         // aceita o mesmo formato do exemplo oficial, igual o /users/{id}/items_visits.
         jsonDoMl(userId, `/visits/items?ids=${ids.join(',')}&date_from=${de}&date_to=${ate}`),
-        jsonDoMl(userId, `/items?ids=${ids.join(',')}&attributes=id,shipping,available_quantity,permalink`),
+        itemsMultiget(userId, ids, 'id,shipping,available_quantity,permalink'),
     ]);
 
     const saida = {};
@@ -1317,7 +1310,7 @@ async function anunciosSemVenda(userId, mlUserId, vendidos) {
     const parados = ids.filter((id) => !vendidos.has(id));
     if (!parados.length) return { quantos: 0, exemplos: [], lidos: ids.length };
 
-    const fichas = await jsonDoMl(userId, `/items?ids=${parados.slice(0, 20).join(',')}&attributes=id,title,price,available_quantity,permalink`);
+    const fichas = await itemsMultiget(userId, parados.slice(0, 20), 'id,title,price,available_quantity,permalink');
     const exemplos = (Array.isArray(fichas) ? fichas : [])
         .filter((f) => f.code === 200 && f.body)
         .map((f) => ({ id: f.body.id, titulo: f.body.title, preco: numeroMl(f.body.price), estoque: numeroMl(f.body.available_quantity), link: f.body.permalink || null }))
@@ -1359,7 +1352,7 @@ async function fretesDosItens(userId, mlUserId, itens) {
 async function estoqueDosMaisVendidos(userId, itens, dias) {
     const alvo = itens.slice(0, RESUMO_ITENS_PARA_ESTOQUE);
     if (!alvo.length) return [];
-    const fichas = await jsonDoMl(userId, `/items?ids=${alvo.map((i) => i.id).join(',')}&attributes=id,title,available_quantity,permalink`);
+    const fichas = await itemsMultiget(userId, alvo.map((i) => i.id), 'id,title,available_quantity,permalink');
     const porId = new Map();
     for (const f of Array.isArray(fichas) ? fichas : []) {
         if (f.code === 200 && f.body) porId.set(f.body.id, f.body);

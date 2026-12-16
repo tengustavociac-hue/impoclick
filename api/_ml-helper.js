@@ -127,6 +127,37 @@ async function mlFetch(userId, pathAndQuery, opts = {}, returnMlUserId = false) 
     return resp;
 }
 
+// O Mercado Livre depreciou o multiget GET /items?ids=... em dez/2026 (403
+// "ResourceDeprecated: client no longer allowed to consume this resource").
+// O substituto anunciado, /items/bulk, existe mas ignora silenciosamente o
+// parâmetro attributes — devolve só {id}, sem title/price/thumbnail/etc.
+// (confirmado em produção em 16/12/2026) — não é um substituto de verdade.
+// Em vez de depender de outra promessa não documentada, buscamos cada item
+// pelo endpoint único /items/{id} (estável, já usado em vários pontos do
+// projeto), em paralelo com um teto de concorrência, e devolvemos no MESMO
+// formato {code, body} do multiget antigo — assim quem já lia `entry.code`/
+// `entry.body` continua funcionando sem mudar mais nada.
+async function itemsMultiget(userId, ids, attributes, concorrencia = 8) {
+    const unicos = [...new Set(ids)].filter(Boolean);
+    const qs = attributes ? `?attributes=${attributes}` : '';
+    const saida = [];
+    let proximo = 0;
+    async function trabalhador() {
+        while (proximo < unicos.length) {
+            const id = unicos[proximo++];
+            try {
+                const resp = await mlFetch(userId, `/items/${encodeURIComponent(id)}${qs}`);
+                const body = resp.ok ? await resp.json().catch(() => null) : null;
+                saida.push({ code: resp.status, body });
+            } catch (e) {
+                saida.push({ code: 0, body: null });
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(concorrencia, unicos.length) }, trabalhador));
+    return saida;
+}
+
 // Antes, todo endpoint confiava cegamente no header user-token (o próprio
 // front-end mandava o UUID do usuário sem provar que era ele mesmo) — bastava
 // alguém saber/adivinhar o UUID de outra pessoa pra ler os dados dela. Agora
@@ -316,6 +347,7 @@ async function requireAccess(req, res, notConnectedShape = false) {
 module.exports = {
     ML_BASE,
     mlFetch,
+    itemsMultiget,
     supabaseAdmin,
     getVerifiedUserId,
     getVerifiedUser,

@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { mlFetch, supabaseAdmin, requireAccess } = require('./_ml-helper');
+const { mlFetch, itemsMultiget, supabaseAdmin, requireAccess } = require('./_ml-helper');
 const { painelDeAds, metricasVariosItens, custosDeTabela, vendasDoPeriodo, periodo: periodoAds } = require('./_ads-painel');
 const { shopeeFetch } = require('./_shopee-helper');
 
@@ -67,39 +67,37 @@ async function mapWithConcurrency(items, limit, fn) {
 // de /reviews/item, a API devolve a lista vazia mesmo quando o produto tem avaliações.
 async function fetchItemMeta(userId, itemIds) {
     const meta = {};
-    for (let i = 0; i < itemIds.length; i += 20) {
-        const batch = itemIds.slice(i, i + 20);
-        // secure_thumbnail junto com thumbnail: o campo `thumbnail` do Mercado
-        // Livre vem em http://, o que gera mixed content na página (servida em
-        // https) — o navegador promove sozinho, mas registra violação de CSP e
-        // enchia o console com centenas de avisos. O secure_thumbnail já vem em
-        // https; o thumbnail fica só como fallback, normalizado abaixo.
-        const resp = await mlFetch(userId, `/items?ids=${batch.join(',')}&attributes=id,title,thumbnail,secure_thumbnail,catalog_product_id,user_product_id,status,available_quantity,category_id,listing_type_id,shipping,price,original_price`);
-        if (!resp.ok) continue;
-        const data = await resp.json();
-        for (const entry of data) {
-            if (entry.code === 200 && entry.body) {
-                meta[entry.body.id] = {
-                    title: entry.body.title,
-                    thumbnail: toHttps(entry.body.secure_thumbnail || entry.body.thumbnail),
-                    catalogProductId: entry.body.catalog_product_id || null,
-                    userProductId: entry.body.user_product_id || null,
-                    status: entry.body.status || null,
-                    estoque: typeof entry.body.available_quantity === 'number' ? entry.body.available_quantity : null,
-                    // Necessários para saber quanto sobra numa promoção: a
-                    // tarifa depende de categoria + tipo de anúncio, e o frete
-                    // depende do tipo de logística.
-                    categoryId: entry.body.category_id || null,
-                    listingTypeId: entry.body.listing_type_id || null,
-                    logisticType: (entry.body.shipping && entry.body.shipping.logistic_type) || 'drop_off',
-                    // Preço em vigor AGORA (já reflete a promoção ativa, se
-                    // houver) e o preço cheio. É daqui que sai o piso da
-                    // automação: quanto o anúncio deixa hoje, e não um número
-                    // digitado à mão anúncio por anúncio.
-                    price: typeof entry.body.price === 'number' ? entry.body.price : null,
-                    originalPrice: typeof entry.body.original_price === 'number' ? entry.body.original_price : null,
-                };
-            }
+    // secure_thumbnail junto com thumbnail: o campo `thumbnail` do Mercado
+    // Livre vem em http://, o que gera mixed content na página (servida em
+    // https) — o navegador promove sozinho, mas registra violação de CSP e
+    // enchia o console com centenas de avisos. O secure_thumbnail já vem em
+    // https; o thumbnail fica só como fallback, normalizado abaixo.
+    const entradas = await itemsMultiget(
+        userId, itemIds,
+        'id,title,thumbnail,secure_thumbnail,catalog_product_id,user_product_id,status,available_quantity,category_id,listing_type_id,shipping,price,original_price'
+    );
+    for (const entry of entradas) {
+        if (entry.code === 200 && entry.body) {
+            meta[entry.body.id] = {
+                title: entry.body.title,
+                thumbnail: toHttps(entry.body.secure_thumbnail || entry.body.thumbnail),
+                catalogProductId: entry.body.catalog_product_id || null,
+                userProductId: entry.body.user_product_id || null,
+                status: entry.body.status || null,
+                estoque: typeof entry.body.available_quantity === 'number' ? entry.body.available_quantity : null,
+                // Necessários para saber quanto sobra numa promoção: a
+                // tarifa depende de categoria + tipo de anúncio, e o frete
+                // depende do tipo de logística.
+                categoryId: entry.body.category_id || null,
+                listingTypeId: entry.body.listing_type_id || null,
+                logisticType: (entry.body.shipping && entry.body.shipping.logistic_type) || 'drop_off',
+                // Preço em vigor AGORA (já reflete a promoção ativa, se
+                // houver) e o preço cheio. É daqui que sai o piso da
+                // automação: quanto o anúncio deixa hoje, e não um número
+                // digitado à mão anúncio por anúncio.
+                price: typeof entry.body.price === 'number' ? entry.body.price : null,
+                originalPrice: typeof entry.body.original_price === 'number' ? entry.body.original_price : null,
+            };
         }
     }
     return meta;
@@ -111,20 +109,15 @@ async function fetchItemMeta(userId, itemIds) {
 // atributos — pesado — de anúncios que nem entram nesta tela.
 async function fetchLinkESku(userId, itemIds) {
     const porItem = {};
-    for (let i = 0; i < itemIds.length; i += 20) {
-        const batch = itemIds.slice(i, i + 20);
-        const resp = await mlFetch(userId, `/items?ids=${batch.join(',')}&attributes=id,permalink,attributes`);
-        if (!resp.ok) continue;
-        const data = await resp.json();
-        for (const entry of data) {
-            if (entry.code !== 200 || !entry.body) continue;
-            const atributos = Array.isArray(entry.body.attributes) ? entry.body.attributes : [];
-            const sku = atributos.find(a => a.id === 'SELLER_SKU');
-            porItem[entry.body.id] = {
-                permalink: entry.body.permalink || null,
-                sellerSku: (sku && (sku.value_name || sku.value_id)) || null,
-            };
-        }
+    const entradas = await itemsMultiget(userId, itemIds, 'id,permalink,attributes');
+    for (const entry of entradas) {
+        if (entry.code !== 200 || !entry.body) continue;
+        const atributos = Array.isArray(entry.body.attributes) ? entry.body.attributes : [];
+        const sku = atributos.find(a => a.id === 'SELLER_SKU');
+        porItem[entry.body.id] = {
+            permalink: entry.body.permalink || null,
+            sellerSku: (sku && (sku.value_name || sku.value_id)) || null,
+        };
     }
     return porItem;
 }
@@ -2145,19 +2138,13 @@ async function keepActiveWithStock(userId, ads) {
     if (ads.length === 0) return ads;
 
     const situacao = {};
-    for (let i = 0; i < ads.length; i += 20) {
-        const batch = ads.slice(i, i + 20).map((ad) => ad.itemId);
-        const resp = await mlFetch(userId, `/items?ids=${batch.join(',')}&attributes=id,status,available_quantity`);
-        if (!resp.ok) continue;
-
-        const data = await resp.json();
-        for (const entry of data) {
-            if (entry.code === 200 && entry.body) {
-                situacao[entry.body.id] = {
-                    status: entry.body.status,
-                    available: entry.body.available_quantity,
-                };
-            }
+    const entradas = await itemsMultiget(userId, ads.map((ad) => ad.itemId), 'id,status,available_quantity');
+    for (const entry of entradas) {
+        if (entry.code === 200 && entry.body) {
+            situacao[entry.body.id] = {
+                status: entry.body.status,
+                available: entry.body.available_quantity,
+            };
         }
     }
 

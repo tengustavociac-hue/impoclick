@@ -13,7 +13,7 @@
 //   - Métricas valem até 90 dias para trás e são atualizadas às 10h (GMT-3). A
 //     janela de atribuição de uma venda a um clique é de 14 dias.
 
-const { mlFetch } = require('./_ml-helper');
+const { mlFetch, itemsMultiget } = require('./_ml-helper');
 
 const SITE = 'MLB';
 
@@ -409,8 +409,8 @@ async function painelDeAds(userId) {
     const detalhes = new Map();
     for (let i = 0; i < semVenda.length; i += 20) {
         const lote = semVenda.slice(i, i + 20).map((a) => a.item_id);
-        const r = await pedirJson(userId, `/items?ids=${lote.join(',')}&attributes=id,category_id`);
-        for (const e of (Array.isArray(r.dados) ? r.dados : [])) {
+        const itensDoLote = await itemsMultiget(userId, lote, 'id,category_id');
+        for (const e of itensDoLote) {
             if (e.code === 200 && e.body) detalhes.set(e.body.id, e.body);
         }
     }
