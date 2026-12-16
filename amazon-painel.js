@@ -32,8 +32,26 @@ import { Card, Badge, Button, Alert, EmptyState, DataTable, Input, h } from './d
 
 /**
  * @typedef {{ sku: string, unidades: number, precoMedioUn: number | null,
- *   taxaMediaUn: number | null, moeda: string | null, pedidos: number }} ItemMargem
+ *   taxaMediaUn: number | null, taxasPorTipo: Array<{ tipo: string, valorUn: number | null }>,
+ *   moeda: string | null, pedidos: number }} ItemMargem
  */
+
+// Rótulos conhecidos de FeeType da Amazon (Finances API) — qualquer tipo que
+// a Amazon mandar e não estiver aqui aparece com o próprio código, sem travar.
+const AMAZON_FEE_TIPO_ROTULO = {
+  Commission: 'Comissão da categoria',
+  FBAPerUnitFulfillmentFee: 'Fulfillment do FBA (picking/packing/envio)',
+  FBAPerOrderFulfillmentFee: 'Fulfillment do FBA (por pedido)',
+  FBAWeightBasedFee: 'Fulfillment do FBA (por peso)',
+  TechnologyFee: 'Taxa de tecnologia',
+  GiftwrapFee: 'Embalagem para presente',
+  GiftwrapChargeback: 'Estorno de embalagem para presente',
+  VariableClosingFee: 'Taxa variável de fechamento',
+  FixedClosingFee: 'Taxa fixa de fechamento',
+  RefundCommission: 'Estorno de comissão (devolução)',
+  DigitalServicesFee: 'Taxa de serviços digitais',
+  ShippingChargeback: 'Estorno de frete',
+};
 
 const estado = {
   /** @type {{ connected: boolean, motivo?: string, error?: string } | null} */
@@ -65,6 +83,8 @@ const estado = {
     cortado: false,
     /** @type {string | null} */
     erro: null,
+    /** @type {string | null} SKU com o detalhamento da taxa aberto no momento. */
+    detalheSku: null,
   },
   /** @type {Record<string, number>} Custo cadastrado por SKU — mesma tabela ml_item_costs do ML/Patrocinados, chave prefixada "amz:" pra não colidir com um MLB. */
   custos: {},
@@ -423,6 +443,47 @@ function celulaCustoMargem(it) {
       `${lucro ? 'Lucro' : 'Prejuízo'}: ${dinheiro(Math.abs(c.lucroUn), it.moeda)} (${(c.lucroPct * 100).toFixed(1)}%)`));
 }
 
+/** @param {ItemMargem} it */
+function celulaTaxaMargem(it) {
+  if (it.taxaMediaUn == null) return dinheiro(it.taxaMediaUn, it.moeda);
+  return h('button', {
+    type: 'button',
+    className: 'amp-taxa-link',
+    attrs: { 'aria-label': 'Ver de que é composta a taxa Amazon de ' + it.sku },
+    on: { click: () => { estado.margem.detalheSku = it.sku; desenhar(); } },
+  }, dinheiro(it.taxaMediaUn, it.moeda));
+}
+
+function modalDetalheTaxa() {
+  const sku = estado.margem.detalheSku;
+  if (!sku) return null;
+  const it = estado.margem.itens.find((x) => x.sku === sku);
+  if (!it) return null;
+
+  const fechar = () => { estado.margem.detalheSku = null; desenhar(); };
+  const linhas = (it.taxasPorTipo || []).map((t) => h('tr', {},
+    h('td', {}, AMAZON_FEE_TIPO_ROTULO[t.tipo] || t.tipo),
+    h('td', { className: 'is-num' }, dinheiro(t.valorUn, it.moeda))));
+
+  const cartao = h('div', { className: 'modal-card', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'amp-detalhe-titulo' } },
+    h('div', { className: 'modal-header' },
+      h('h3', { attrs: { id: 'amp-detalhe-titulo' } }, 'Taxa Amazon · ' + sku),
+      h('button', { type: 'button', className: 'modal-close-btn', attrs: { 'aria-label': 'Fechar' }, on: { click: fechar } }, '×')),
+    h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' } },
+      'Média por unidade vendida nos últimos 30 dias, somando todas as tarifas que a Amazon cobrou nessas vendas (Finances API).'),
+    h('table', { className: 'ic-table' },
+      h('tbody', {}, ...linhas,
+        h('tr', { className: 'amp-taxa-total' },
+          h('td', {}, h('strong', {}, 'Total')),
+          h('td', { className: 'is-num' }, h('strong', {}, dinheiro(it.taxaMediaUn, it.moeda)))))),
+    h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '1rem' } },
+      'Não inclui armazenagem mensal do FBA (cobrada à parte, não por venda) nem imposto — o imposto entra no cálculo de margem logo abaixo.'));
+
+  const fundo = h('div', { className: 'modal-overlay', attrs: { id: 'amp-detalhe-taxa' } }, cartao);
+  fundo.addEventListener('click', (e) => { if (e.target === fundo) fechar(); });
+  return fundo;
+}
+
 function blocoMargem() {
   const m = estado.margem;
   const imposto = Input({
@@ -464,7 +525,7 @@ function blocoMargem() {
                 columns: [
                   { key: 'sku', label: 'SKU', primary: true },
                   { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
-                  { key: 'taxa', label: 'Taxa Amazon (média)', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.taxaMediaUn, it.moeda) },
+                  { key: 'taxa', label: 'Taxa Amazon (média)', align: 'right', render: celulaTaxaMargem },
                   { key: 'unidades', label: 'Unidades (30d)', align: 'right', render: (/** @type {ItemMargem} */ it) => String(it.unidades) },
                   { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
                 ],
@@ -481,7 +542,7 @@ function blocoMargem() {
 }
 
 function tela() {
-  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoAnuncios(), blocoMargem());
+  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoAnuncios(), blocoMargem(), modalDetalheTaxa());
 }
 
 function desenhar() {

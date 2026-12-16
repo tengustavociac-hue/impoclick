@@ -9,3 +9,23 @@
     gap: 0.15rem;
     font-size: 0.85rem;
 }
+
+.amp-taxa-link {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    color: var(--primary);
+    text-decoration: underline dotted;
+    cursor: pointer;
+}
+
+.amp-taxa-link:hover,
+.amp-taxa-link:focus-visible {
+    text-decoration-style: solid;
+}
+
+.amp-taxa-total td {
+    border-top: 1px solid var(--border-color);
+    padding-top: 0.5rem;
+}

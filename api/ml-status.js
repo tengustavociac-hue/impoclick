@@ -235,18 +235,25 @@ async function handleAmazonMargem(req, res, userId) {
                         .reduce((soma, c) => soma + (Number(c.ChargeAmount && c.ChargeAmount.CurrencyAmount) || 0), 0);
                     let taxasItem = 0;
                     let moeda = null;
+                    const porTipoItem = {};
                     (item.ItemFeeList || []).forEach((fee) => {
                         if (fee.FeeAmount && typeof fee.FeeAmount.CurrencyAmount !== 'undefined') {
-                            taxasItem += Math.abs(Number(fee.FeeAmount.CurrencyAmount) || 0);
+                            const valor = Math.abs(Number(fee.FeeAmount.CurrencyAmount) || 0);
+                            const tipo = fee.FeeType || 'Outra';
+                            taxasItem += valor;
+                            porTipoItem[tipo] = (porTipoItem[tipo] || 0) + valor;
                             moeda = moeda || fee.FeeAmount.CurrencyCode;
                         }
                     });
-                    if (!porSku[sku]) porSku[sku] = { sku, unidades: 0, receita: 0, taxas: 0, moeda: null, pedidos: 0 };
+                    if (!porSku[sku]) porSku[sku] = { sku, unidades: 0, receita: 0, taxas: 0, porTipo: {}, moeda: null, pedidos: 0 };
                     porSku[sku].unidades += qtd;
                     porSku[sku].receita += receitaItem;
                     porSku[sku].taxas += taxasItem;
                     porSku[sku].moeda = porSku[sku].moeda || moeda;
                     porSku[sku].pedidos += 1;
+                    Object.entries(porTipoItem).forEach(([tipo, valor]) => {
+                        porSku[sku].porTipo[tipo] = (porSku[sku].porTipo[tipo] || 0) + valor;
+                    });
                 });
             });
         } catch (e) {
@@ -260,6 +267,9 @@ async function handleAmazonMargem(req, res, userId) {
             unidades: it.unidades,
             precoMedioUn: it.unidades > 0 ? it.receita / it.unidades : null,
             taxaMediaUn: it.unidades > 0 ? it.taxas / it.unidades : null,
+            taxasPorTipo: Object.entries(it.porTipo)
+                .map(([tipo, valor]) => ({ tipo, valorUn: it.unidades > 0 ? valor / it.unidades : null }))
+                .sort((a, b) => b.valorUn - a.valorUn),
             moeda: it.moeda,
             pedidos: it.pedidos,
         }))
