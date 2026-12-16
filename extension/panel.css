@@ -1545,6 +1545,14 @@
     line-height: 1.4;
 }
 
+/* Card de price_to_win — substitui a tabela quando a lista completa de
+   concorrentes vem bloqueada pelo Mercado Livre (ver blocoPrecoParaGanhar). */
+.impo-m-ptw { padding: 0 20px 20px; border-top: 1px solid var(--border-subtle); }
+.impo-m-ptw .impo-m-resumo { margin: 0 -20px; }
+.impo-m-ptw-bloco { margin-top: 14px; font-size: 12.5px; }
+.impo-m-ptw-bloco strong { color: var(--text-title); }
+.impo-m-ptw-bloco ul { margin: 4px 0 0; padding-left: 18px; color: var(--text-muted); line-height: 1.6; }
+
 /* A tabela rola dentro da própria caixa: a página do ML atrás nunca ganha
    barra horizontal por causa do nosso conteúdo. */
 .impo-m-rolagem { overflow: auto; border-top: 1px solid var(--border-subtle); }

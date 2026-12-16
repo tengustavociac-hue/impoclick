@@ -989,6 +989,46 @@ async function handleCatalogo(req, res, userId) {
         }
     }
 
+    // A lista completa de concorrentes (/products/{id}/items) não é
+    // documentada pelo Mercado Livre e ele vem bloqueando com
+    // PA_UNAUTHORIZED_RESULT_FROM_POLICIES (ver comentário no topo da função).
+    // O substituto OFICIAL não é uma lista — é por anúncio:
+    // /items/{id}/price_to_win devolve se ESTE anúncio (do vendedor logado)
+    // está ganhando, por quanto, o preço exato pra ganhar, o que o líder tem
+    // de vantagem (boosts) e por que não está ganhando (reason). Só funciona
+    // para um anúncio do próprio vendedor autenticado — por isso só tentamos
+    // quando a lista bloqueou e sabemos qual item a página está exibindo.
+    let precoParaGanhar = null;
+    if (concorrentesIndisponiveis && itemIdAtual) {
+        try {
+            const respPTW = await mlFetch(userId, `/items/${itemIdAtual}/price_to_win?version=v2`);
+            if (respPTW.ok) {
+                const ptw = await respPTW.json();
+                precoParaGanhar = {
+                    itemId: ptw.item_id,
+                    precoAtual: ptw.current_price ?? null,
+                    moeda: ptw.currency_id || null,
+                    precoParaGanhar: ptw.price_to_win ?? null,
+                    status: ptw.status || null,
+                    visitShare: ptw.visit_share || null,
+                    concorrentesCompartilhandoPrimeiro: ptw.competitors_sharing_first_place ?? null,
+                    motivos: Array.isArray(ptw.reason) ? ptw.reason : [],
+                    boosts: Array.isArray(ptw.boosts) ? ptw.boosts : [],
+                    ganhador: ptw.winner ? {
+                        itemId: ptw.winner.item_id,
+                        preco: ptw.winner.price ?? null,
+                        moeda: ptw.winner.currency_id || null,
+                        boosts: Array.isArray(ptw.winner.boosts) ? ptw.winner.boosts : [],
+                    } : null,
+                };
+            }
+            // 403/404 aqui normalmente é só "este anúncio não é seu" (a página
+            // pode estar exibindo o anúncio de outro vendedor) — não é erro.
+        } catch (e) {
+            // Sem sorte: a tela mantém só o aviso de bloqueio.
+        }
+    }
+
     // Um GET por vendedor, sem repetir: numa disputa é comum o mesmo vendedor
     // ter mais de um anúncio no catálogo.
     const idsVendedores = [...new Set(resultados.map((r) => r.seller_id).filter(Boolean))];
@@ -1061,6 +1101,10 @@ async function handleCatalogo(req, res, userId) {
         // (ver comentário acima); a tela deve avisar isso em vez de mostrar
         // "0 concorrentes" como se o catálogo estivesse vazio.
         concorrentesIndisponiveis,
+        // Substituto oficial da lista bloqueada, só para o anúncio do próprio
+        // vendedor (ver comentário acima). Null quando não deu pra identificar
+        // ou o item exibido não é do vendedor logado.
+        precoParaGanhar,
         // Explícito de propósito: em página de catálogo "tradicional" o MP não
         // declara ganhador, e inventar um a partir da ordem da lista seria
         // apresentar palpite como fato.

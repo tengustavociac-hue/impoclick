@@ -1451,6 +1451,85 @@
         return d.innerHTML;
     }
 
+    // Rótulos do endpoint oficial /items/{id}/price_to_win — substituto da
+    // lista de concorrentes quando o Mercado Livre bloqueia
+    // /products/{id}/items (ver blocoPrecoParaGanhar).
+    const PTW_STATUS_ROTULO = {
+        winning: ['Ganhando', 'sim'],
+        sharing_first_place: ['Dividindo o 1º lugar', 'neutro'],
+        competing: ['Perdendo', 'nao'],
+        listed: ['Fora da competição', 'nao'],
+    };
+    const PTW_MOTIVO_ROTULO = {
+        non_trusted_seller: 'Vendedor marcado como não confiável pelo Mercado Livre',
+        reputation_below_threshold: 'Sua reputação está abaixo do mínimo exigido para competir',
+        winner_has_better_reputation: 'O líder tem uma reputação melhor que a sua',
+        manufacturing_time: 'Seu anúncio tem prazo de fabricação; o líder tem estoque imediato',
+        temporarily_winning_manufacturing_time: 'Ganhando por enquanto — nenhum concorrente no seu nível de reputação sem prazo de fabricação',
+        temporarily_competing_manufacturing_time: 'Competindo por enquanto — o líder também tem prazo de fabricação',
+        temporarily_winning_best_reputation_available: 'Ganhando por enquanto por ser a melhor reputação disponível',
+        temporarily_competing_best_reputation_available: 'Competindo por enquanto por ter a melhor reputação disponível',
+        item_paused: 'Este anúncio está pausado',
+        item_not_opted_in: 'Este anúncio não participa do catálogo',
+        shipping_mode: 'Seu modo de envio é inferior ao do líder (Mercado Envios 2 > Mercado Envios 1 > envio próprio)',
+        newbie_program_seller: 'Limite de vendas do programa de novos vendedores atingido',
+    };
+    const PTW_BOOST_ROTULO = {
+        fulfillment: 'Envio Full',
+        free_installments: 'Parcelamento sem juros',
+        free_shipping: 'Frete grátis',
+        shipping_collect: 'Mercado Envios Coleta',
+        same_day_shipping: 'Envio no mesmo dia',
+        shipping_quarantine: 'Envio normal',
+    };
+
+    // Card com a posição do PRÓPRIO anúncio na disputa (preço atual x preço
+    // para ganhar, vantagens do líder, motivo de não estar competindo).
+    // Mostrado no lugar da tabela de concorrentes quando o Mercado Livre
+    // bloqueia a lista completa — é a única fonte oficial que sobra, e é por
+    // anúncio, não uma lista de todos os vendedores.
+    function blocoPrecoParaGanhar(ptw) {
+        const statusInfo = PTW_STATUS_ROTULO[ptw.status] || [ptw.status || '—', 'neutro'];
+        const precoAtual = typeof ptw.precoAtual === 'number' ? moedaBR(ptw.precoAtual) : '—';
+        const precoGanhar = typeof ptw.precoParaGanhar === 'number' ? moedaBR(ptw.precoParaGanhar) : null;
+        const precoLider = ptw.ganhador && typeof ptw.ganhador.preco === 'number' ? moedaBR(ptw.ganhador.preco) : null;
+
+        const motivos = (ptw.motivos || [])
+            .map((m) => '<li>' + escaparTexto(PTW_MOTIVO_ROTULO[m] || m) + '</li>')
+            .join('');
+
+        // Só o que o líder tem e o vendedor não (oportunidade de melhoria) —
+        // é a ação concreta, não uma comparação completa das duas listas.
+        const boostsPorId = {};
+        (ptw.boosts || []).forEach((b) => { boostsPorId[b.id] = b; });
+        const vantagensDoLider = (ptw.ganhador && ptw.ganhador.boosts || [])
+            .filter((b) => b.status === 'boosted' && boostsPorId[b.id] && boostsPorId[b.id].status !== 'boosted')
+            .map((b) => '<li>' + escaparTexto(PTW_BOOST_ROTULO[b.id] || b.description || b.id) + '</li>')
+            .join('');
+
+        const stat = (rotulo, valor, classe) =>
+            '<div class="impo-m-stat ' + (classe || '') + '">'
+            +   '<span class="impo-m-stat-val">' + valor + '</span>'
+            +   '<span class="impo-m-stat-rot">' + rotulo + '</span>'
+            + '</div>';
+
+        return '<div class="impo-m-ptw">'
+            + '<p class="impo-cat-vazio">'
+            +   'O Mercado Livre bloqueou a lista completa de concorrentes deste catálogo '
+            +   '(restrição deles, não do Impoclick). Em vez dela, aqui está a posição OFICIAL '
+            +   'do seu próprio anúncio na disputa.'
+            + '</p>'
+            + '<div class="impo-m-resumo">'
+            +   stat('Posição', pilula(statusInfo[0], statusInfo[1]))
+            +   stat('Preço atual', precoAtual)
+            +   (precoGanhar ? stat('Preço para ganhar', precoGanhar, 'impo-m-stat-destaque') : '')
+            +   (precoLider ? stat('Preço do líder', precoLider) : '')
+            + '</div>'
+            + (motivos ? '<div class="impo-m-ptw-bloco"><strong>Por que não está ganhando:</strong><ul>' + motivos + '</ul></div>' : '')
+            + (vantagensDoLider ? '<div class="impo-m-ptw-bloco"><strong>Vantagens que o líder tem e você não:</strong><ul>' + vantagensDoLider + '</ul></div>' : '')
+            + '</div>';
+    }
+
     // ── Modal de concorrentes ─────────────────────────────────────────
     //
     // O cartão tem 288px: espremer sete colunas ali obrigava a quebrar preço em
@@ -1582,20 +1661,22 @@
             +   '</header>'
             +   (dados.nome ? '<p class="impo-m-produto">' + escaparTexto(dados.nome) + '</p>' : '')
             +   resumo
-            +   '<div class="impo-m-rolagem">'
-            +     '<table class="impo-m-tabela">'
-            +       '<thead><tr>'
-            +         '<th>Vendedor</th><th>UF</th><th>Envio</th>'
-            +         '<th class="impo-m-num">Preço</th>'
-            +         '<th class="impo-m-num">Visitas/dia</th>'
-            +         '<th class="impo-m-num">Fatia</th>'
-            +         '<th>Anúncio</th><th>Reputação</th><th>Frete</th>'
-            +       '</tr></thead>'
-            +       '<tbody>' + (linhas || '<tr><td colspan="9">' + (dados.concorrentesIndisponiveis
-                        ? 'O Mercado Livre bloqueou o acesso à lista completa de concorrentes deste catálogo (restrição deles, não do Impoclick). A aba "Líder do catálogo" continua funcionando normalmente.'
-                        : 'Nenhum concorrente encontrado.') + '</td></tr>') + '</tbody>'
-            +     '</table>'
-            +   '</div>'
+            +   (!linhas && dados.concorrentesIndisponiveis && dados.precoParaGanhar
+                ? blocoPrecoParaGanhar(dados.precoParaGanhar)
+                : '<div class="impo-m-rolagem">'
+                +   '<table class="impo-m-tabela">'
+                +     '<thead><tr>'
+                +       '<th>Vendedor</th><th>UF</th><th>Envio</th>'
+                +       '<th class="impo-m-num">Preço</th>'
+                +       '<th class="impo-m-num">Visitas/dia</th>'
+                +       '<th class="impo-m-num">Fatia</th>'
+                +       '<th>Anúncio</th><th>Reputação</th><th>Frete</th>'
+                +     '</tr></thead>'
+                +     '<tbody>' + (linhas || '<tr><td colspan="9">' + (dados.concorrentesIndisponiveis
+                          ? 'O Mercado Livre bloqueou o acesso à lista completa de concorrentes deste catálogo (restrição deles, não do Impoclick). A aba "Líder do catálogo" continua funcionando normalmente.'
+                          : 'Nenhum concorrente encontrado.') + '</td></tr>') + '</tbody>'
+                +   '</table>'
+                + '</div>')
             +   '<footer class="impo-m-rodape">'
             +     'Dados da API oficial do Mercado Livre · Impoclick'
             +   '</footer>'
