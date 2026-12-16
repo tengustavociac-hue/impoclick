@@ -1133,12 +1133,16 @@ function somarDiasIso(dia, n) {
 }
 
 /** Consulta ao ML que pode faltar: devolve null em vez de derrubar o resumo. */
-async function jsonDoMl(userId, caminho, opcoes) {
+async function jsonDoMl(userId, caminho, opcoes, rotuloDiag) {
     try {
         const resp = await mlFetch(userId, caminho, opcoes);
-        if (!resp.ok) return null;
+        if (!resp.ok) {
+            if (rotuloDiag) console.error(`[resumo-diag] ${rotuloDiag} ${caminho} HTTP ${resp.status}: ${await resp.text()}`);
+            return null;
+        }
         return await resp.json();
     } catch (err) {
+        if (rotuloDiag) console.error(`[resumo-diag] ${rotuloDiag} ${caminho} exceção:`, err);
         return null;
     }
 }
@@ -1252,14 +1256,15 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado) {
  */
 async function detalheDosItens(userId, ids, de, ate, dias) {
     if (!ids.length) return {};
-    const desde = `${de}T00:00:00.000-03:00`;
-    const limite = `${ate}T23:59:59.000-03:00`;
 
     const [visitas, fichas] = await Promise.all([
         // O multiget de visitas é /visits/items (não /items/visits, que era o
         // endereço errado e devolvia nada). Se ele falhar, cada anúncio é
         // consultado pela janela de tempo: mais chamadas, mas o número aparece.
-        jsonDoMl(userId, `/visits/items?ids=${ids.join(',')}&date_from=${desde}&date_to=${limite}`),
+        // Data pura (YYYY-MM-DD): com data-hora e offset o ML passou a recusar
+        // com "unknown date format" (visto em produção em 16/12/2026) — só
+        // aceita o mesmo formato do exemplo oficial, igual o /users/{id}/items_visits.
+        jsonDoMl(userId, `/visits/items?ids=${ids.join(',')}&date_from=${de}&date_to=${ate}`),
         jsonDoMl(userId, `/items?ids=${ids.join(',')}&attributes=id,shipping,available_quantity,permalink`),
     ]);
 
@@ -1398,7 +1403,11 @@ async function handleResumo(req, res, userId) {
         jsonDoMl(userId, `/questions/search?seller_id=${mlUserId}&status=UNANSWERED&limit=1&api_version=4`),
         jsonDoMl(userId, `/users/${mlUserId}/items/search?status=active&limit=1`),
         jsonDoMl(userId, `/users/${mlUserId}/items/search?status=paused&limit=1`),
-        jsonDoMl(userId, `/users/${mlUserId}/items_visits?date_from=${de}T00:00:00.000-03:00&date_to=${ate}T23:59:59.000-03:00`),
+        // O Mercado Livre passou a rejeitar data-hora com offset aqui (HTTP 400
+        // "unknown date format") — só esse endpoint quer YYYY-MM-DD puro, igual
+        // o exemplo da documentação oficial; orders/search (acima) aceita o
+        // datetime com offset numa boa, por isso só este ponto mudou.
+        jsonDoMl(userId, `/users/${mlUserId}/items_visits?date_from=${de}&date_to=${ate}`, {}, 'visitas-resumo'),
         jsonDoMl(userId, `/orders/search?seller=${mlUserId}&order.status=cancelled`
             + `&order.date_created.from=${de}T00:00:00.000-03:00&order.date_created.to=${ate}T23:59:59.000-03:00&limit=1`),
     ]);
