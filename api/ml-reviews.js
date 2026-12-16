@@ -1397,6 +1397,7 @@ async function gravarAcoesAutomacao(ctx) {
 // Só nesse caso dá para concluir que um anúncio ausente da lista está pausado;
 // se a varredura estiver em janelas, ausência não prova nada.
 async function checkPromotions(userId, itemIds, meta, listaCompleta) {
+    const itemIdsSet = new Set(itemIds);
     const [activeRes, candidateRes, liquidoRes] = await Promise.all([
         supabaseAdmin
             .from('ml_promotions')
@@ -1597,7 +1598,14 @@ async function checkPromotions(userId, itemIds, meta, listaCompleta) {
         // marcá-lo como encerrado inventava um fim que não aconteceu. Era isso
         // que jogava na aba "Sem promoção" anúncios que estavam em promoção o
         // tempo todo.
-        if (!itensConsultadosComSucesso.has(itemId)) continue;
+        //
+        // Exceção: quando a lista é a varredura inteira da conta (listaCompleta)
+        // e o anúncio nem está nela, ele saiu do ar de vez (pausado/removido) —
+        // nunca mais vai cair em window nenhuma para "sumir da resposta" da
+        // forma normal. Sem isto a linha ficava 'active' para sempre, com a
+        // finish_date antiga, e a tela mostrava "Termina hoje" para promoção
+        // que na verdade tinha terminado há meses.
+        if (!itensConsultadosComSucesso.has(itemId) && (!listaCompleta || itemIdsSet.has(itemId))) continue;
 
         // Trocou de promoção em vez de ficar sem: a campanha antiga acabou,
         // mas o anúncio já está em outra. Aparecer na aba "Sem promoção" seria
