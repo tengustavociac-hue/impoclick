@@ -17,12 +17,14 @@
  * Produtos/catálogo da Amazon (fora de anúncios) ficam de fora por enquanto —
  * a SP-API exige um fluxo assíncrono de relatório pra listar anúncios.
  */
-import { Card, Badge, Button, Alert, EmptyState, DataTable, Input, h } from './design-system/components/index.js';
+import { Card, Badge, Button, Alert, EmptyState, DataTable, Input, Stat, SparkBars, DonutMeter, Icon, h } from './design-system/components/index.js';
 
 /**
  * @typedef {{ id: string, status: string, criadoEm: string, atualizadoEm: string,
  *   total: number | null, moeda: string | null, canal: string | null }} Pedido
  */
+
+/** @typedef {{ id: string, status: string, criadoEm: string, total: number | null, moeda: string | null }} PedidoResumo */
 
 /**
  * @typedef {{ asin: string, sku: string | null, campaign_id: string, campaign_name: string | null,
@@ -65,6 +67,20 @@ const estado = {
   erro: null,
   /** @type {Record<string, { carregando?: boolean, erro?: boolean, taxas?: number, moeda?: string | null }>} */
   taxasPorPedido: {},
+  // Dataset separado da tabela paginada acima: a Amazon só devolve pedidos do
+  // mais ANTIGO pro mais novo dentro da janela, então a 1ª página de 100 não
+  // representa os pedidos mais recentes de verdade — isso aqui segue o
+  // NextToken até cobrir os últimos AMP_DIAS_GRAFICO dias inteiros (ou um
+  // teto de segurança), só pra resumo/gráfico/dicas.
+  resumo: {
+    carregando: false,
+    carregouUmaVez: false,
+    /** @type {PedidoResumo[]} */
+    pedidos: [],
+    cortado: false,
+    /** @type {string | null} */
+    erro: null,
+  },
   ads: {
     /** @type {{ connected: boolean, motivo?: string, error?: string, relatorioAtualizadoEm?: string | null } | null} */
     status: null,
@@ -137,13 +153,123 @@ function statusBadge(status) {
   return Badge({ tone: info.tom, dot: true, children: info.rotulo });
 }
 
+// Pro resumo de pedidos agrupamos os ~8 status brutos da Amazon em 3 baldes
+// de ESTADO (entregue / em andamento / problema) — é composição de estado,
+// não identidade de categoria, por isso usa a paleta de status (sucesso/
+// alerta/perigo), não as cores de gráfico var(--chart-n).
+/** @param {string} status */
+function baldeStatus(status) {
+  if (status === 'Shipped') return 'ok';
+  if (status === 'Canceled' || status === 'Unfulfillable') return 'erro';
+  return 'andamento';
+}
+const AMP_BALDE_INFO = {
+  ok: { rotulo: 'Enviados', cor: 'var(--success)' },
+  andamento: { rotulo: 'Em andamento', cor: 'var(--warning)' },
+  erro: { rotulo: 'Cancelados / com problema', cor: 'var(--danger)' },
+};
+
+const AMP_DIAS_GRAFICO = 14;
+const AMP_DIA_MS = 86400000;
+/** @param {string | Date} data */
+const amChaveDia = (data) => new Date(data).toISOString().slice(0, 10);
+/** @param {string} chave */
+const amDiaCurto = (chave) => chave.slice(8, 10) + '/' + chave.slice(5, 7);
+
+// Resumo + gráfico dos últimos AMP_DIAS_GRAFICO dias — antes disso a tela só
+// listava cada pedido numa tabela enorme, sem dar nenhuma visão geral. Fica
+// na mesma janela do gráfico (14 dias, não os 30 do título da seção) porque
+// essa conta tem volume alto o bastante pra o teto de segurança de pedidos
+// (AMAZON_RECENTES_PEDIDOS_LIMITE) não sobrar nem pra cobrir os últimos 14.
+function resumoPedidos() {
+  const pedidos = estado.resumo.pedidos;
+  const validos = pedidos.filter((p) => p.status !== 'Canceled' && p.total != null);
+  const faturamento = validos.reduce((s, p) => s + /** @type {number} */ (p.total), 0);
+  const moeda = (validos[0] && validos[0].moeda) || (pedidos[0] && pedidos[0].moeda) || 'BRL';
+  const cancelados = pedidos.filter((p) => p.status === 'Canceled').length;
+
+  const dias = Array.from({ length: AMP_DIAS_GRAFICO },
+    (_, i) => amChaveDia(new Date(Date.now() - (AMP_DIAS_GRAFICO - 1 - i) * AMP_DIA_MS)));
+  const porDia = dias.map((d) => pedidos.filter((p) => p.criadoEm && amChaveDia(p.criadoEm) === d).length);
+
+  /** @type {Record<'ok' | 'andamento' | 'erro', number>} */
+  const porBalde = { ok: 0, andamento: 0, erro: 0 };
+  pedidos.forEach((p) => { porBalde[baldeStatus(p.status)]++; });
+
+  return {
+    faturamento, moeda, totalPedidos: pedidos.length, cancelados,
+    ticketMedio: validos.length ? faturamento / validos.length : null,
+    dias, porDia, porBalde,
+  };
+}
+
+function blocoResumoPedidos() {
+  if (estado.resumo.carregando && !estado.resumo.carregouUmaVez) {
+    return [Card({ compact: true, children: h('p', { style: { color: 'var(--text-muted)' } }, `Carregando resumo dos últimos ${AMP_DIAS_GRAFICO} dias…`) })];
+  }
+  if (estado.resumo.erro) {
+    return [Card({ children: Alert({ tone: 'danger', title: 'Erro ao calcular o resumo', children: estado.resumo.erro }) })];
+  }
+  const r = resumoPedidos();
+  if (!r.totalPedidos) return [];
+
+  /** @param {string} rotulo @param {string} valor @param {string} [nota] */
+  const cartao = (rotulo, valor, nota) => Card({ compact: true, children: [
+    Stat({ label: rotulo, size: 'sm', value: valor }),
+    nota && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.25rem' } }, nota),
+  ] });
+
+  const baldes = /** @type {Array<'ok' | 'andamento' | 'erro'>} */ (['ok', 'andamento', 'erro'])
+    .map((k) => ({ ...AMP_BALDE_INFO[k], valor: r.porBalde[k] }))
+    .filter((b) => b.valor > 0);
+
+  return [
+    h('div', { className: 'amp-numeros' },
+      cartao(`Faturamento (${AMP_DIAS_GRAFICO}d)`, dinheiro(r.faturamento, r.moeda), estado.resumo.cortado ? `Baseado nos primeiros ${r.totalPedidos} pedidos; há mais no período.` : undefined),
+      cartao('Pedidos', String(r.totalPedidos)),
+      cartao('Ticket médio', dinheiro(r.ticketMedio, r.moeda)),
+      cartao('Cancelados', String(r.cancelados), r.totalPedidos ? Math.round((r.cancelados / r.totalPedidos) * 100) + '% dos pedidos' : undefined)),
+    Card({
+      eyebrow: 'Últimos ' + AMP_DIAS_GRAFICO + ' dias',
+      title: 'Pedidos por dia',
+      children: h('div', { className: 'amp-chart-row' },
+        h('div', { className: 'amp-chart-col' },
+          SparkBars({ data: r.porDia, labels: r.dias.map((d, i) => (i % 2 === 0 ? amDiaCurto(d) : '')) })),
+        baldes.length > 0 && h('div', { className: 'amp-status-col' },
+          DonutMeter({ segments: baldes.map((b) => ({ value: Math.round((b.valor / r.totalPedidos) * 100), color: b.cor })), size: 108, thickness: 18, value: String(r.totalPedidos), label: 'pedidos' }),
+          h('ul', { className: 'amp-status-legenda' }, baldes.map((b) => h('li', {},
+            h('span', { className: 'amp-status-cor', style: { background: b.cor } }),
+            h('span', {}, b.rotulo), h('strong', {}, String(b.valor))))))),
+    }),
+  ];
+}
+
 // ── Dados ────────────────────────────────────────────────────────────
 
 async function buscarStatus() {
   const r = await amazonApiFetch('/api/ml-status?provider=amazon', 10000);
   estado.status = r || { connected: false, motivo: 'falha_rede' };
   desenhar();
-  if (estado.status.connected) await buscarPedidos();
+  if (estado.status.connected) await Promise.all([buscarPedidos(), buscarResumoPedidos()]);
+}
+
+// Pode levar alguns segundos a mais que buscarPedidos: segue várias páginas
+// de pedidos pra cobrir os AMP_DIAS_GRAFICO dias inteiros, não só a primeira
+// página (ver handleAmazonPedidosRecentes).
+async function buscarResumoPedidos() {
+  estado.resumo.carregando = true;
+  desenhar();
+  const r = await amazonApiFetch(`/api/ml-status?provider=amazon&action=pedidos-recentes&dias=${AMP_DIAS_GRAFICO}`, 30000);
+  estado.resumo.carregando = false;
+  estado.resumo.carregouUmaVez = true;
+  if (r) {
+    estado.resumo.erro = null;
+    estado.resumo.pedidos = r.pedidos || [];
+    estado.resumo.cortado = !!r.cortado;
+  } else {
+    estado.resumo.erro = 'Não foi possível calcular o resumo agora (a Amazon pode ter recusado por excesso de chamadas recentes). Recarregue a página em alguns instantes.';
+  }
+  desenhar();
 }
 
 /** @param {string} [nextToken] */
@@ -271,6 +397,8 @@ function celulaTaxas(pedido) {
     liquido != null && h('strong', {}, `Líquido: ${dinheiro(liquido, info.moeda)}`));
 }
 
+// Fica fechado por padrão: a lista pedido-a-pedido é o que deixava a tela
+// poluída — o resumo + gráfico acima já respondem a maioria das perguntas.
 function blocoPedidos() {
   if (!estado.pedidos.length && !estado.carregando) {
     return EmptyState({
@@ -280,24 +408,26 @@ function blocoPedidos() {
     });
   }
 
-  return h('div', {},
-    DataTable({
-      columns: [
-        { key: 'id', label: 'Pedido', primary: true },
-        { key: 'criadoEm', label: 'Data', render: (/** @type {Pedido} */ p) => dataCurta(p.criadoEm) },
-        { key: 'status', label: 'Status', render: (/** @type {Pedido} */ p) => statusBadge(p.status) },
-        { key: 'total', label: 'Total', align: 'right', render: (/** @type {Pedido} */ p) => dinheiro(p.total, p.moeda) },
-        { key: 'taxas', label: 'Taxas Amazon / líquido', render: celulaTaxas },
-      ],
-      rows: estado.pedidos,
-    }),
-    estado.nextToken && h('div', { style: { textAlign: 'center', marginTop: '1rem' } },
-      Button({
-        variant: 'outline', size: 'sm',
-        children: estado.carregando ? 'Carregando…' : 'Carregar mais pedidos',
-        disabled: estado.carregando,
-        on: { click: () => buscarPedidos(estado.nextToken || undefined) },
-      })));
+  return h('details', { className: 'amp-detalhe' },
+    h('summary', {}, 'Ver todos os pedidos (' + estado.pedidos.length + (estado.nextToken ? '+' : '') + ')'),
+    h('div', { style: { marginTop: '1rem' } },
+      DataTable({
+        columns: [
+          { key: 'id', label: 'Pedido', primary: true },
+          { key: 'criadoEm', label: 'Data', render: (/** @type {Pedido} */ p) => dataCurta(p.criadoEm) },
+          { key: 'status', label: 'Status', render: (/** @type {Pedido} */ p) => statusBadge(p.status) },
+          { key: 'total', label: 'Total', align: 'right', render: (/** @type {Pedido} */ p) => dinheiro(p.total, p.moeda) },
+          { key: 'taxas', label: 'Taxas Amazon / líquido', render: celulaTaxas },
+        ],
+        rows: estado.pedidos,
+      }),
+      estado.nextToken && h('div', { style: { textAlign: 'center', marginTop: '1rem' } },
+        Button({
+          variant: 'outline', size: 'sm',
+          children: estado.carregando ? 'Carregando…' : 'Carregar mais pedidos',
+          disabled: estado.carregando,
+          on: { click: () => buscarPedidos(estado.nextToken || undefined) },
+        }))));
 }
 
 function blocoSpApi() {
@@ -329,13 +459,16 @@ function blocoSpApi() {
     });
   }
 
-  return Card({
-    eyebrow: 'Amazon · Selling Partner API',
-    title: 'Pedidos (últimos 30 dias)',
-    children: h('div', {},
-      estado.erro && Alert({ tone: 'danger', title: 'Erro ao carregar', children: estado.erro }),
-      blocoPedidos()),
-  });
+  return [
+    ...blocoResumoPedidos(),
+    Card({
+      eyebrow: 'Amazon · Selling Partner API',
+      title: 'Pedidos (últimos 30 dias)',
+      children: h('div', {},
+        estado.erro && Alert({ tone: 'danger', title: 'Erro ao carregar', children: estado.erro }),
+        blocoPedidos()),
+    }),
+  ];
 }
 
 /** @param {ProdutoAnunciado} p */
@@ -465,6 +598,11 @@ function modalDetalheTaxa() {
     h('td', {}, AMAZON_FEE_TIPO_ROTULO[t.tipo] || t.tipo),
     h('td', { className: 'is-num' }, dinheiro(t.valorUn, it.moeda))));
 
+  // Imposto pedido pelo usuário direto nesta tela, em vez de só no rodapé
+  // apontando pra tabela de margem — mesma alíquota de lá (estado.impostoPct).
+  const imposto = it.precoMedioUn != null ? it.precoMedioUn * (estado.impostoPct / 100) : null;
+  const totalDescontado = imposto != null && it.taxaMediaUn != null ? it.taxaMediaUn + imposto : null;
+
   const cartao = h('div', { className: 'modal-card', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'amp-detalhe-titulo' } },
     h('div', { className: 'modal-header' },
       h('h3', { attrs: { id: 'amp-detalhe-titulo' } }, 'Taxa Amazon · ' + sku),
@@ -474,10 +612,16 @@ function modalDetalheTaxa() {
     h('table', { className: 'ic-table' },
       h('tbody', {}, ...linhas,
         h('tr', { className: 'amp-taxa-total' },
-          h('td', {}, h('strong', {}, 'Total')),
-          h('td', { className: 'is-num' }, h('strong', {}, dinheiro(it.taxaMediaUn, it.moeda)))))),
+          h('td', {}, h('strong', {}, 'Total de taxas Amazon')),
+          h('td', { className: 'is-num' }, h('strong', {}, dinheiro(it.taxaMediaUn, it.moeda)))),
+        imposto != null && h('tr', {},
+          h('td', {}, 'Imposto sobre a venda (' + num(estado.impostoPct) + '%)'),
+          h('td', { className: 'is-num' }, dinheiro(imposto, it.moeda))),
+        totalDescontado != null && h('tr', { className: 'amp-taxa-total' },
+          h('td', {}, h('strong', {}, 'Total descontado (taxa + imposto)')),
+          h('td', { className: 'is-num' }, h('strong', {}, dinheiro(totalDescontado, it.moeda)))))),
     h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '1rem' } },
-      'Não inclui armazenagem mensal do FBA (cobrada à parte, não por venda) nem imposto — o imposto entra no cálculo de margem logo abaixo.'));
+      'Não inclui armazenagem mensal do FBA, cobrada à parte, fora de cada venda. O imposto usa a alíquota de "Margem por produto" logo abaixo — mude lá para atualizar aqui também.'));
 
   const fundo = h('div', { className: 'modal-overlay', attrs: { id: 'amp-detalhe-taxa' } }, cartao);
   fundo.addEventListener('click', (e) => { if (e.target === fundo) fechar(); });
@@ -541,8 +685,148 @@ function blocoMargem() {
   });
 }
 
+// ── Dicas ────────────────────────────────────────────────────────────
+// Insights calculados em cima do que a própria tela já carregou (margem,
+// anúncios, pedidos) — nenhuma chamada extra à Amazon.
+
+const AMP_TOM_PESO = { danger: 0, warning: 1, info: 2, success: 3 };
+const AMP_TOM_ICONE = { danger: 'error', warning: 'warning', info: 'lightbulb', success: 'check_circle' };
+
+/** @typedef {{ tom: 'danger' | 'warning' | 'info' | 'success', titulo: string, texto: string }} Dica */
+
+/** @returns {Dica[]} */
+function gerarDicas() {
+  /** @type {Dica[]} */
+  const dicas = [];
+  const itens = estado.margem.itens;
+  if (!itens.length) return dicas;
+
+  const comMargem = itens
+    .map((it) => ({ it, m: contaMargemItem(it) }))
+    .filter((x) => x.m != null);
+
+  const prejuizo = comMargem.filter((x) => /** @type {any} */ (x.m).lucroUn < 0)
+    .sort((a, b) => /** @type {any} */ (a.m).lucroUn - /** @type {any} */ (b.m).lucroUn);
+  if (prejuizo.length) {
+    const piores = prejuizo.slice(0, 3).map((x) => `${x.it.sku} (${dinheiro(/** @type {any} */ (x.m).lucroUn, x.it.moeda)}/un)`).join(', ');
+    dicas.push({
+      tom: 'danger',
+      titulo: (prejuizo.length === 1 ? '1 produto está' : `${prejuizo.length} produtos estão`) + ' dando prejuízo real',
+      texto: `Depois de taxa, imposto e custo, cada unidade vendida sai no vermelho: ${piores}`
+        + (prejuizo.length > 3 ? ` e mais ${prejuizo.length - 3}.` : '.')
+        + ' Considere subir o preço, revisar a modalidade de envio ou pausar o anúncio.',
+    });
+  }
+
+  const apertada = comMargem.filter((x) => /** @type {any} */ (x.m).lucroUn >= 0 && /** @type {any} */ (x.m).lucroPct < 0.10)
+    .sort((a, b) => /** @type {any} */ (a.m).lucroPct - /** @type {any} */ (b.m).lucroPct);
+  if (apertada.length) {
+    const piores = apertada.slice(0, 3).map((x) => `${x.it.sku} (${(/** @type {any} */ (x.m).lucroPct * 100).toFixed(1)}%)`).join(', ');
+    dicas.push({
+      tom: 'warning',
+      titulo: (apertada.length === 1 ? '1 produto' : `${apertada.length} produtos`) + ' com margem abaixo de 10%',
+      texto: `Qualquer promoção, aumento de taxa ou devolução já vira prejuízo: ${piores}`
+        + (apertada.length > 3 ? ` e mais ${apertada.length - 3}.` : '.'),
+    });
+  }
+
+  const taxaAlta = itens
+    .filter((it) => it.taxaMediaUn != null && it.precoMedioUn != null && it.precoMedioUn > 0 && (it.taxaMediaUn / it.precoMedioUn) > 0.4)
+    .sort((a, b) => (/** @type {number} */ (b.taxaMediaUn) / /** @type {number} */ (b.precoMedioUn)) - (/** @type {number} */ (a.taxaMediaUn) / /** @type {number} */ (a.precoMedioUn)));
+  if (taxaAlta.length) {
+    const piores = taxaAlta.slice(0, 3)
+      .map((it) => `${it.sku} (${Math.round((/** @type {number} */ (it.taxaMediaUn) / /** @type {number} */ (it.precoMedioUn)) * 100)}%)`).join(', ');
+    dicas.push({
+      tom: 'warning',
+      titulo: 'Taxa da Amazon acima de 40% do preço em ' + taxaAlta.length + (taxaAlta.length === 1 ? ' produto' : ' produtos'),
+      texto: `${piores}. Clique no valor da taxa na tabela "Margem por produto" para ver se o maior peso é comissão (rever categoria/preço) ou fulfillment do FBA (rever peso/embalagem).`,
+    });
+  }
+
+  const semCusto = itens.filter((it) => it.unidades >= 3 && estado.custos[CHAVE_CUSTO(it.sku)] == null);
+  if (semCusto.length) {
+    dicas.push({
+      tom: 'info',
+      titulo: `Falta o custo de ${semCusto.length} produto${semCusto.length > 1 ? 's' : ''} com venda recorrente`,
+      texto: 'Sem custo cadastrado não dá pra saber se dão lucro de verdade: '
+        + semCusto.slice(0, 5).map((it) => it.sku).join(', ') + (semCusto.length > 5 ? '…' : '.'),
+    });
+  }
+
+  if (estado.ads.produtos.length) {
+    /** @type {Record<string, { lucroUn: number, lucroPct: number }>} */
+    const porSkuMargem = {};
+    comMargem.forEach((x) => { if (x.it.sku) porSkuMargem[x.it.sku] = /** @type {any} */ (x.m); });
+    const queimando = estado.ads.produtos
+      .map((p) => {
+        const m = p.sku ? porSkuMargem[p.sku] : null;
+        if (!m || !(p.vendas_atribuidas > 0)) return null;
+        const lucroAtribuido = p.vendas_atribuidas * m.lucroPct;
+        return p.gasto > lucroAtribuido ? { p, lucroAtribuido } : null;
+      })
+      .filter((x) => x != null);
+    if (queimando.length) {
+      queimando.sort((a, b) => (/** @type {any} */ (b).p.gasto - /** @type {any} */ (b).lucroAtribuido) - (/** @type {any} */ (a).p.gasto - /** @type {any} */ (a).lucroAtribuido));
+      const piores = queimando.slice(0, 3)
+        .map((x) => `${/** @type {any} */ (x).p.sku || /** @type {any} */ (x).p.asin} (gastou ${dinheiro(/** @type {any} */ (x).p.gasto, 'BRL')}, lucro de ${dinheiro(/** @type {any} */ (x).lucroAtribuido, 'BRL')})`)
+        .join('; ');
+      dicas.push({
+        tom: 'danger',
+        titulo: 'Anúncio gastando mais do que o produto lucra em ' + queimando.length + (queimando.length === 1 ? ' campanha' : ' campanhas'),
+        texto: `${piores}. Baixe o lance/orçamento dessas campanhas ou pause — hoje elas estão financiando a venda, não lucrando com ela.`,
+      });
+    }
+  }
+
+  const r = resumoPedidos();
+  if (r.totalPedidos >= 5) {
+    const pctCancel = r.cancelados / r.totalPedidos;
+    if (pctCancel > 0.15) {
+      dicas.push({
+        tom: 'warning',
+        titulo: `${Math.round(pctCancel * 100)}% dos pedidos foram cancelados`,
+        texto: 'Acima do normal. Vale checar estoque desatualizado, endereço do centro de distribuição ou prazo de envio apertado — cancelamento em excesso também pesa contra a conta na Amazon.',
+      });
+    }
+  }
+
+  dicas.sort((a, b) => AMP_TOM_PESO[a.tom] - AMP_TOM_PESO[b.tom]);
+  if (!dicas.length) {
+    dicas.push({
+      tom: 'success',
+      titulo: 'Nenhum problema encontrado nos produtos analisados',
+      texto: 'Margem, taxa da Amazon e cancelamento estão dentro do esperado para quem já tem custo cadastrado.',
+    });
+  }
+  return dicas;
+}
+
+function blocoDicas() {
+  if (!estado.margem.carregouUmaVez) {
+    return Card({
+      eyebrow: 'Dicas',
+      title: 'Dicas para melhorar o resultado',
+      children: EmptyState({
+        icon: 'tips_and_updates',
+        title: 'Calcule a margem para ver dicas personalizadas',
+        children: 'As dicas cruzam preço, taxa, custo e (se conectado) o gasto com anúncios de cada produto — role até "Margem por produto" e clique em "Calcular margem".',
+      }),
+    });
+  }
+  const dicas = gerarDicas();
+  if (!dicas.length) return null;
+
+  return Card({
+    eyebrow: 'Dicas',
+    title: 'Dicas para melhorar o resultado',
+    children: h('ul', { className: 'amp-dicas' }, dicas.map((d) => h('li', { className: 'amp-dica is-' + d.tom },
+      Icon({ name: AMP_TOM_ICONE[d.tom] }),
+      h('div', {}, h('strong', {}, d.titulo), h('p', {}, d.texto))))),
+  });
+}
+
 function tela() {
-  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoAnuncios(), blocoMargem(), modalDetalheTaxa());
+  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoDicas(), blocoAnuncios(), blocoMargem(), modalDetalheTaxa());
 }
 
 function desenhar() {

@@ -88,6 +88,12 @@ async function disconnectAmazon(req, res) {
 // seguinte — sem looping aqui dentro: ao contrário do resumo do ML, ainda não
 // sabemos o volume típico de pedidos Amazon do usuário, então não faz sentido
 // arriscar estourar o tempo da função varrendo tudo de uma vez.
+// A Amazon devolve sempre do pedido mais ANTIGO pro mais novo dentro da
+// janela de CreatedAfter — testamos SortOrder=Descending de verdade (request
+// real contra a conta) e o parâmetro não muda nada, a v0 do Orders API não
+// respeita. Por isso o gráfico "pedidos por dia" usa handleAmazonPedidosRecentes
+// (abaixo), que segue o NextToken até cobrir os últimos 14 dias de verdade,
+// em vez de confiar só nesta primeira página.
 async function handleAmazonPedidos(req, res, userId) {
     const params = new URLSearchParams({ MarketplaceIds: AMAZON_MARKETPLACE_ID });
     params.set('CreatedAfter', req.query.createdAfter || new Date(Date.now() - 30 * 86400000).toISOString());
@@ -111,6 +117,56 @@ async function handleAmazonPedidos(req, res, userId) {
     }));
 
     res.json({ pedidos, nextToken: payload.NextToken || null });
+}
+
+const AMAZON_RECENTES_PEDIDOS_LIMITE = 600;
+
+// Pedidos dos últimos N dias (?dias=, padrão 30), de verdade, pro resumo e
+// pro gráfico do painel. Segue o NextToken até não sobrar mais página (a
+// última sempre chega perto de "agora", já que não há CreatedBefore) ou até
+// o teto de segurança — diferente de handleAmazonPedidos, que devolve só a
+// primeira página (a mais antiga da janela) pra tabela paginar. O Orders API
+// também tem rajada curta (visto em produção: 429 depois de poucas chamadas
+// seguidas numa conta de volume alto) — por isso o retry único no 429 e o
+// "cortado" sendo marcado também quando uma página no meio do loop falha,
+// não só quando bate o teto de segurança.
+async function handleAmazonPedidosRecentes(req, res, userId) {
+    const dias = Math.min(90, Math.max(1, Number(req.query.dias) || 30));
+    const createdAfter = new Date(Date.now() - dias * 86400000).toISOString();
+    const brutos = [];
+    let nextToken = null;
+    let primeiraPaginaFalhou = false;
+    let parouPorErro = false;
+    do {
+        const params = new URLSearchParams({ MarketplaceIds: AMAZON_MARKETPLACE_ID });
+        if (nextToken) params.set('NextToken', nextToken);
+        else params.set('CreatedAfter', createdAfter);
+        let resp = await amazonFetch(userId, `/orders/v0/orders?${params.toString()}`);
+        // Uma tentativa extra no 429 — o Orders API tem rajada curta, e sem
+        // isso uma página no meio do loop já encerrava tudo antes da hora.
+        if (resp.status === 429) {
+            await new Promise((r) => setTimeout(r, 3000));
+            resp = await amazonFetch(userId, `/orders/v0/orders?${params.toString()}`);
+        }
+        if (!resp.ok) { if (!nextToken) primeiraPaginaFalhou = true; else parouPorErro = true; break; }
+        const data = await resp.json();
+        const payload = data.payload || {};
+        brutos.push(...(payload.Orders || []));
+        nextToken = payload.NextToken || null;
+    } while (nextToken && brutos.length < AMAZON_RECENTES_PEDIDOS_LIMITE);
+
+    // Página 1 falhando (ex.: 429 de quota) não é "zero pedidos" — sem isso o
+    // painel mostrava resumo vazio como se a conta não tivesse vendido nada.
+    if (primeiraPaginaFalhou) return res.status(503).json({ error: 'Amazon indisponível ou quota excedida; tente de novo em instantes.' });
+
+    const pedidos = brutos.map((o) => ({
+        id: o.AmazonOrderId,
+        status: o.OrderStatus,
+        criadoEm: o.PurchaseDate,
+        total: o.OrderTotal ? Number(o.OrderTotal.Amount) : null,
+        moeda: o.OrderTotal ? o.OrderTotal.CurrencyCode : null,
+    }));
+    res.json({ pedidos, cortado: brutos.length >= AMAZON_RECENTES_PEDIDOS_LIMITE || parouPorErro });
 }
 
 // Taxas que a Amazon cobrou num pedido específico — o dado que falta para
@@ -284,11 +340,12 @@ async function handleAmazonMargem(req, res, userId) {
 async function tratarAmazon(req, res) {
     if (req.method === 'POST') return await disconnectAmazon(req, res);
 
-    if (req.query.action === 'pedidos' || req.query.action === 'financas' || req.query.action === 'margem') {
+    if (req.query.action === 'pedidos' || req.query.action === 'pedidos-recentes' || req.query.action === 'financas' || req.query.action === 'margem') {
         const userId = await requireAccess(req, res);
         if (!userId) return;
         try {
             if (req.query.action === 'pedidos') return await handleAmazonPedidos(req, res, userId);
+            if (req.query.action === 'pedidos-recentes') return await handleAmazonPedidosRecentes(req, res, userId);
             if (req.query.action === 'margem') return await handleAmazonMargem(req, res, userId);
             return await handleAmazonFinancas(req, res, userId);
         } catch (err) {
@@ -524,6 +581,44 @@ async function handleShopeeProdutos(req, res, userId) {
     });
 }
 
+// Tudo que a Shopee desconta do vendedor num pedido, somado a partir do
+// order_income do get_escrow_detail. A lista é maior que o óbvio
+// (comissão + serviço) de propósito: numa loja brasileira entram também a
+// taxa de processamento, a comissão de afiliado (AMS), o "pay per sale" e a
+// taxa de campanha — deixar qualquer uma de fora infla a margem, que é
+// justamente o número que o vendedor usa pra decidir preço.
+//
+// net_commission_fee / net_service_fee são os valores BR DEPOIS do rebate
+// (seller_product_rebate): quando a Shopee devolve parte da comissão, é esse
+// o custo real. Por isso eles têm prioridade sobre commission_fee/service_fee
+// em vez de somar junto — somar os dois contaria a mesma tarifa duas vezes.
+const SHOPEE_TAXAS_CAMPOS = [
+    'seller_transaction_fee',
+    'credit_card_transaction_fee',
+    'seller_order_processing_fee',
+    'order_ams_commission_fee',
+    'pay_per_sale',
+    'ads_escrow_top_up_fee_or_technical_support_fee',
+    'campaign_fee',
+    'fbs_fee',
+    'sspl_fee',
+];
+
+function somarTaxasShopee(renda) {
+    if (!renda) return 0;
+    let total = 0;
+    for (const campo of SHOPEE_TAXAS_CAMPOS) total += Math.abs(numShopee(renda[campo]) || 0);
+
+    // Comissão e serviço: o líquido do rebate quando a Shopee informa (BR),
+    // senão o bruto.
+    const comissaoLiquida = numShopee(renda.net_commission_fee);
+    total += Math.abs(comissaoLiquida != null ? comissaoLiquida : (numShopee(renda.commission_fee) || 0));
+    const servicoLiquido = numShopee(renda.net_service_fee);
+    total += Math.abs(servicoLiquido != null ? servicoLiquido : (numShopee(renda.service_fee) || 0));
+
+    return total;
+}
+
 // Taxas cobradas pela Shopee num pedido específico (Payment API), a peça que
 // falta para a margem pós-Shopee — mesmo papel de handleAmazonFinancas.
 async function handleShopeeFinancas(req, res, userId) {
@@ -536,17 +631,10 @@ async function handleShopeeFinancas(req, res, userId) {
     if (data.error) return res.status(502).json({ error: `Shopee recusou get_escrow_detail: ${data.error} — ${data.message || ''}` });
 
     const renda = (data.response && data.response.order_income) || {};
-    // Soma as tarifas conhecidas (comissão, serviço, transação, cartão) — os
-    // nomes de campo seguem a documentação pública da Payment API v2; se a
-    // Shopee usar outro nome aqui, a diferença fica visível como "bruto" na
-    // resposta em vez de ficar escondida.
-    const campos = ['commission_fee', 'service_fee', 'seller_transaction_fee', 'credit_card_transaction_fee'];
-    let taxas = 0;
-    for (const campo of campos) taxas += Math.abs(numShopee(renda[campo]) || 0);
 
     res.json({
         orderSn,
-        taxasCobradas: Math.round(taxas * 100) / 100,
+        taxasCobradas: Math.round(somarTaxasShopee(renda) * 100) / 100,
         moeda: renda.currency || null,
         bruto: renda,
     });
@@ -644,8 +732,7 @@ async function handleShopeeResumo(req, res, userId) {
                 const data = await resp.json();
                 if (data.error) continue;
                 const renda = (data.response && data.response.order_income) || {};
-                const taxa = ['commission_fee', 'service_fee', 'seller_transaction_fee', 'credit_card_transaction_fee']
-                    .reduce((acc, campo) => acc + Math.abs(numShopee(renda[campo]) || 0), 0);
+                const taxa = somarTaxasShopee(renda);
                 if (taxa > 0) amostras.push(taxa);
             } catch (e) { /* amostra perdida não derruba o resumo */ }
         }
@@ -684,6 +771,318 @@ async function handleShopeeResumo(req, res, userId) {
     });
 }
 
+// ── Anúncios da Shopee (Ads API) ─────────────────────────────────────
+// Diferente da Amazon, aqui não precisa de cron: a Shopee responde o
+// desempenho na hora, sem relatório assíncrono (ver amazon_ads_conexao.sql e
+// _amazon-ads-helper.js, que existem só por causa disso). Em compensação, o
+// gasto NÃO vem por produto: vem por campanha. Ligar um ao outro custa três
+// chamadas — lista de campanhas, configuração (que carrega os item_id) e
+// desempenho diário.
+const SHOPEE_ADS_LOTE = 100; // teto documentado de campaign_id por chamada
+const SHOPEE_ADS_MAX_CAMPANHAS = 300;
+
+// A Ads API da Shopee usa DD-MM-YYYY, e não epoch como o resto da API v2.
+function dataAdsShopee(epochSeg) {
+    const d = new Date(epochSeg * 1000);
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    return `${dd}-${mm}-${d.getUTCFullYear()}`;
+}
+
+// Chamada de Ads que devolve null (em vez de estourar) quando a loja não tem
+// o módulo liberado: anúncio é opcional: a margem sem o gasto de ads ainda é
+// útil, então uma recusa aqui não pode derrubar a tela inteira.
+async function jsonAdsShopee(userId, path) {
+    try {
+        const resp = await shopeeFetch(userId, path);
+        if (!resp.ok) {
+            console.error(`[shopee-diag] ads ${path.split('?')[0]} HTTP ${resp.status}: ${await resp.text()}`);
+            return null;
+        }
+        const data = await resp.json();
+        if (data.error) {
+            console.error(`[shopee-diag] ads ${path.split('?')[0]} error=${data.error} message=${data.message}`);
+            return null;
+        }
+        return data.response != null ? data.response : null;
+    } catch (err) {
+        console.error(`[shopee-diag] ads ${path.split('?')[0]} exceção: ${err.message}`);
+        return null;
+    }
+}
+
+// Gasto com anúncios no período, atribuído a cada item_id anunciado.
+// `rateado` marca o produto cujo gasto veio de uma campanha automática com
+// vários itens: a Shopee não diz quanto daquele gasto saiu de cada produto,
+// então o valor é dividido em partes iguais e a tela avisa que é rateio, em
+// vez de apresentar um número exato que não existe.
+async function gastoAdsPorItemShopee(userId, deSeg, ateSeg) {
+    const campanhas = [];
+    let offset = 0;
+    for (;;) {
+        const r = await jsonAdsShopee(userId, `/api/v2/ads/get_product_level_campaign_id_list?ad_type=all&offset=${offset}&limit=${SHOPEE_ADS_LOTE}`);
+        if (!r) return { disponivel: false, motivo: 'sem_acesso', porItem: {} };
+        const lista = r.campaign_list || [];
+        for (const c of lista) if (c && c.campaign_id) campanhas.push(String(c.campaign_id));
+        if (!r.has_next_page || lista.length === 0 || campanhas.length >= SHOPEE_ADS_MAX_CAMPANHAS) break;
+        offset += lista.length;
+    }
+    if (campanhas.length === 0) return { disponivel: true, porItem: {}, campanhas: 0 };
+
+    // Campanha → produtos anunciados. info_type 1 (comum, traz item_id_list) e
+    // 4 (anúncio automático de produto, traz item_id + nome).
+    const itensPorCampanha = new Map();
+    const nomePorItem = {};
+    for (let i = 0; i < campanhas.length; i += SHOPEE_ADS_LOTE) {
+        const lote = campanhas.slice(i, i + SHOPEE_ADS_LOTE);
+        const r = await jsonAdsShopee(userId, `/api/v2/ads/get_product_level_campaign_setting_info?info_type_list=1,4&campaign_id_list=${lote.join(',')}`);
+        if (!r) continue;
+        for (const c of r.campaign_list || []) {
+            if (!c || !c.campaign_id) continue;
+            const ids = new Set();
+            for (const id of (c.common_info && c.common_info.item_id_list) || []) if (id) ids.add(String(id));
+            for (const a of c.auto_product_ads_info || []) {
+                if (!a || !a.item_id) continue;
+                ids.add(String(a.item_id));
+                if (a.product_name) nomePorItem[String(a.item_id)] = a.product_name;
+            }
+            if (ids.size > 0) itensPorCampanha.set(String(c.campaign_id), [...ids]);
+        }
+    }
+
+    // Desempenho diário por campanha, somado no período.
+    const start = dataAdsShopee(deSeg);
+    const fim = dataAdsShopee(ateSeg);
+    const porItem = {};
+    let campanhasComGasto = 0;
+
+    for (let i = 0; i < campanhas.length; i += SHOPEE_ADS_LOTE) {
+        const lote = campanhas.slice(i, i + SHOPEE_ADS_LOTE);
+        const r = await jsonAdsShopee(userId, `/api/v2/ads/get_product_campaign_daily_performance?start_date=${start}&end_date=${fim}&campaign_id_list=${lote.join(',')}`);
+        if (!r) continue;
+        // A resposta vem como lista (uma entrada por loja/região); aceitar
+        // objeto solto também, pra não quebrar se a Shopee mudar o envelope.
+        const blocos = Array.isArray(r) ? r : [r];
+        for (const bloco of blocos) {
+            for (const c of (bloco && bloco.campaign_list) || []) {
+                if (!c || !c.campaign_id) continue;
+                const itens = itensPorCampanha.get(String(c.campaign_id));
+                if (!itens || itens.length === 0) continue;
+
+                let gasto = 0;
+                let cliques = 0;
+                let impressoes = 0;
+                let pedidosAds = 0;
+                let gmv = 0;
+                for (const m of c.metrics_list || []) {
+                    gasto += Math.abs(numShopee(m.expense) || 0);
+                    cliques += numShopee(m.clicks) || 0;
+                    impressoes += numShopee(m.impression) || 0;
+                    // broad_* inclui a venda indireta (comprou outro produto da
+                    // loja depois do clique); é o número que a própria Shopee
+                    // mostra como resultado da campanha.
+                    pedidosAds += numShopee(m.broad_order) || 0;
+                    gmv += numShopee(m.broad_gmv) || 0;
+                }
+                if (gasto === 0 && cliques === 0 && impressoes === 0) continue;
+                campanhasComGasto += 1;
+
+                const fatia = 1 / itens.length;
+                for (const itemId of itens) {
+                    if (!porItem[itemId]) {
+                        porItem[itemId] = { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0, rateado: false, campanhas: 0 };
+                    }
+                    porItem[itemId].gasto += gasto * fatia;
+                    porItem[itemId].cliques += cliques * fatia;
+                    porItem[itemId].impressoes += impressoes * fatia;
+                    porItem[itemId].pedidosAds += pedidosAds * fatia;
+                    porItem[itemId].gmv += gmv * fatia;
+                    porItem[itemId].campanhas += 1;
+                    if (itens.length > 1) porItem[itemId].rateado = true;
+                }
+            }
+        }
+    }
+
+    return { disponivel: true, porItem, nomePorItem, campanhas: campanhas.length, campanhasComGasto };
+}
+
+// ── Margem por produto ───────────────────────────────────────────────
+// Mesma pergunta que handleAmazonMargem responde, com duas diferenças: a
+// Shopee cobra as tarifas por PEDIDO (só ams_commission_fee é por item — ver
+// somarTaxasShopee), então a taxa de cada produto sai rateada pela parte dele
+// na receita do pedido; e aqui entra também o gasto com anúncios, que na aba
+// da Amazon fica numa tabela à parte.
+const SHOPEE_MARGEM_PEDIDOS_LIMITE = 300;
+const SHOPEE_MARGEM_ORCAMENTO_MS = 38000; // sobra folga dentro dos 60s da function
+
+async function handleShopeeMargem(req, res, userId) {
+    const dias = Math.min(90, Math.max(7, numShopee(req.query.dias) || 30));
+    const agora = Math.floor(Date.now() / 1000);
+    const de = agora - dias * 86400;
+    const inicio = Date.now();
+
+    // Anúncios primeiro: são poucas chamadas e baratas, e se a loja não tiver
+    // o módulo liberado a tela precisa saber disso pra avisar.
+    const ads = await gastoAdsPorItemShopee(userId, de, agora);
+
+    const orderSns = [];
+    for (let fim = agora; fim > de; fim -= SHOPEE_JANELA_PEDIDOS_DIAS * 86400) {
+        const inicioJanela = Math.max(de, fim - SHOPEE_JANELA_PEDIDOS_DIAS * 86400);
+        orderSns.push(...(await listarPedidosShopee(userId, inicioJanela, fim)));
+    }
+    const unicos = [...new Set(orderSns)].slice(0, SHOPEE_MARGEM_PEDIDOS_LIMITE);
+    const detalhes = await detalharPedidosShopee(userId, unicos);
+
+    const CONTAM_COMO_VENDA = new Set(['READY_TO_SHIP', 'PROCESSED', 'SHIPPED', 'COMPLETED']);
+    const vendas = detalhes.filter((o) => CONTAM_COMO_VENDA.has(o.order_status));
+
+    const porItem = {};
+    let pedidosProcessados = 0;
+    let pedidosComErro = 0;
+    let pedidosSemTaxa = 0;
+    let cortadoPorTempo = false;
+
+    const registrar = (itemId, nome) => {
+        if (!porItem[itemId]) {
+            // unidadesComTaxa é separado de unidades de propósito: quando o
+            // orçamento de tempo corta a leitura de tarifas no meio, dividir a
+            // tarifa parcial por TODAS as unidades daria uma taxa média baixa
+            // demais — ou seja, uma margem boa demais pra ser verdade. A média
+            // sai só sobre as unidades cuja tarifa foi realmente lida.
+            porItem[itemId] = { id: itemId, nome: nome || null, unidades: 0, unidadesComTaxa: 0, receita: 0, taxas: 0, pedidos: 0, moeda: null, comTaxa: false };
+        }
+        if (nome && !porItem[itemId].nome) porItem[itemId].nome = nome;
+        return porItem[itemId];
+    };
+
+    for (const o of vendas) {
+        // Receita por item sai do próprio pedido (model_discounted_price é por
+        // unidade, mesmo campo do resumo). O escrow serve só pro total de
+        // tarifas do pedido: o discounted_price de lá é ora unitário, ora
+        // subtotal, dependendo da quantidade — não dá pra confiar nele.
+        const linhas = [];
+        for (const it of o.item_list || []) {
+            if (!it.item_id) continue;
+            const qtd = numShopee(it.model_quantity_purchased) || 0;
+            const precoUn = numShopee(it.model_discounted_price) ?? numShopee(it.model_original_price) ?? 0;
+            linhas.push({ itemId: String(it.item_id), nome: it.item_name || null, qtd, receita: precoUn * qtd });
+        }
+        if (linhas.length === 0) continue;
+
+        const receitaPedido = linhas.reduce((soma, l) => soma + l.receita, 0);
+
+        let taxasPedido = null;
+        let moedaPedido = o.currency || null;
+        if (Date.now() - inicio > SHOPEE_MARGEM_ORCAMENTO_MS) {
+            cortadoPorTempo = true;
+        } else {
+            try {
+                const resp = await shopeeFetch(userId, `/api/v2/payment/get_escrow_detail?order_sn=${encodeURIComponent(o.order_sn)}`);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (!data.error) {
+                        const renda = (data.response && data.response.order_income) || {};
+                        taxasPedido = somarTaxasShopee(renda);
+                        moedaPedido = renda.currency || moedaPedido;
+                        // ams_commission_fee é a única tarifa por item: some
+                        // direto no item certo em vez de ratear.
+                        for (const it of renda.items || []) {
+                            if (!it || !it.item_id) continue;
+                            const extra = Math.abs(numShopee(it.ams_commission_fee) || 0);
+                            if (extra > 0) registrar(String(it.item_id), it.item_name).taxas += extra;
+                        }
+                        pedidosProcessados += 1;
+                    } else { pedidosComErro += 1; }
+                } else { pedidosComErro += 1; }
+            } catch (e) {
+                pedidosComErro += 1;
+            }
+        }
+        if (taxasPedido == null) pedidosSemTaxa += 1;
+
+        for (const l of linhas) {
+            const linha = registrar(l.itemId, l.nome);
+            linha.unidades += l.qtd;
+            linha.receita += l.receita;
+            linha.pedidos += 1;
+            linha.moeda = linha.moeda || moedaPedido;
+            if (taxasPedido != null && receitaPedido > 0) {
+                linha.taxas += taxasPedido * (l.receita / receitaPedido);
+                linha.unidadesComTaxa += l.qtd;
+                linha.comTaxa = true;
+            }
+        }
+    }
+
+    // Produto que só gastou com anúncio e não vendeu nada no período também
+    // precisa aparecer: é prejuízo puro, e some se a lista sair só das vendas.
+    for (const [itemId, dados] of Object.entries(ads.porItem || {})) {
+        if (dados.gasto > 0 && !porItem[itemId]) {
+            registrar(itemId, (ads.nomePorItem && ads.nomePorItem[itemId]) || null);
+        }
+    }
+
+    // Nome de quem não veio nem da venda nem do anúncio automático.
+    const semNome = Object.values(porItem).filter((p) => !p.nome).map((p) => p.id).slice(0, 50);
+    if (semNome.length > 0) {
+        try {
+            const resp = await shopeeFetch(userId, `/api/v2/product/get_item_base_info?item_id_list=${semNome.join(',')}`);
+            if (resp.ok) {
+                const data = await resp.json();
+                for (const it of (data.response && data.response.item_list) || []) {
+                    if (it && it.item_id && porItem[String(it.item_id)]) {
+                        porItem[String(it.item_id)].nome = it.item_name || porItem[String(it.item_id)].nome;
+                        porItem[String(it.item_id)].sku = it.item_sku || null;
+                    }
+                }
+            }
+        } catch (e) { /* sem nome a tela mostra o id, não é motivo pra falhar */ }
+    }
+
+    const itens = Object.values(porItem).map((it) => {
+        const a = (ads.porItem && ads.porItem[it.id]) || null;
+        const gastoAds = a ? Math.round(a.gasto * 100) / 100 : (ads.disponivel ? 0 : null);
+        return {
+            id: it.id,
+            nome: it.nome,
+            sku: it.sku || null,
+            unidades: it.unidades,
+            pedidos: it.pedidos,
+            receita: Math.round(it.receita * 100) / 100,
+            precoMedioUn: it.unidades > 0 ? it.receita / it.unidades : null,
+            // Só afirma taxa quando veio de escrow de verdade; sem isso a tela
+            // mostraria R$ 0 de tarifa e uma margem boa demais pra ser real.
+            taxaMediaUn: it.comTaxa && it.unidadesComTaxa > 0 ? it.taxas / it.unidadesComTaxa : null,
+            taxasTotal: it.comTaxa ? Math.round(it.taxas * 100) / 100 : null,
+            // Avisa a tela quando a tarifa cobre só parte das vendas do produto.
+            taxaParcial: it.comTaxa && it.unidadesComTaxa < it.unidades,
+            adsGasto: gastoAds,
+            adsGastoUn: a && it.unidades > 0 ? a.gasto / it.unidades : null,
+            adsRateado: a ? !!a.rateado : false,
+            adsCliques: a ? Math.round(a.cliques) : null,
+            adsImpressoes: a ? Math.round(a.impressoes) : null,
+            adsGmv: a ? Math.round(a.gmv * 100) / 100 : null,
+            moeda: it.moeda,
+        };
+    }).sort((a, b) => b.receita - a.receita || (b.adsGasto || 0) - (a.adsGasto || 0));
+
+    res.json({
+        periodo: { dias },
+        itens,
+        pedidosAnalisados: pedidosProcessados,
+        pedidosComErro,
+        pedidosSemTaxa,
+        cortado: cortadoPorTempo || unicos.length >= SHOPEE_MARGEM_PEDIDOS_LIMITE,
+        ads: {
+            disponivel: !!ads.disponivel,
+            motivo: ads.motivo || null,
+            campanhas: ads.campanhas || 0,
+            campanhasComGasto: ads.campanhasComGasto || 0,
+        },
+    });
+}
+
 async function tratarShopee(req, res) {
     if (req.method === 'POST') {
         const userId = await getVerifiedUserId(req);
@@ -691,13 +1090,14 @@ async function tratarShopee(req, res) {
         return await disconnectShopee(req, res, userId);
     }
 
-    if (['pedidos', 'produtos', 'financas', 'resumo'].includes(req.query.action)) {
+    if (['pedidos', 'produtos', 'financas', 'resumo', 'margem'].includes(req.query.action)) {
         const userId = await requireAccess(req, res);
         if (!userId) return;
         try {
             if (req.query.action === 'pedidos') return await handleShopeePedidos(req, res, userId);
             if (req.query.action === 'produtos') return await handleShopeeProdutos(req, res, userId);
             if (req.query.action === 'financas') return await handleShopeeFinancas(req, res, userId);
+            if (req.query.action === 'margem') return await handleShopeeMargem(req, res, userId);
             return await handleShopeeResumo(req, res, userId);
         } catch (err) {
             return res.status(500).json({ error: err.message });
