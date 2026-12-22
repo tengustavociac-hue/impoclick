@@ -3,49 +3,6 @@
     gap: 1rem;
 }
 
-.shp-stats-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 1.5rem;
-}
-
-.shp-stat {
-    display: flex;
-    flex-direction: column;
-    gap: 0.15rem;
-    min-width: 7rem;
-}
-
-.shp-stat-label {
-    font-size: 0.8rem;
-    color: var(--text-muted);
-}
-
-.shp-stat-valor {
-    font-size: 1.25rem;
-}
-
-.shp-analise {
-    margin-top: 1rem;
-    padding: 0.9rem;
-    border: 1px solid var(--border);
-    border-radius: 0.5rem;
-    background: var(--surface-muted, transparent);
-}
-
-.shp-analise-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
-    gap: 0.75rem;
-}
-
-.shp-analise-grid > div {
-    display: flex;
-    flex-direction: column;
-    gap: 0.15rem;
-    font-size: 0.85rem;
-}
-
 .shp-link-btn {
     background: none;
     border: none;
@@ -55,4 +12,252 @@
     text-align: left;
     cursor: pointer;
     text-decoration: underline dotted;
+}
+
+/* Margem por produto */
+
+.shp-sub {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.shp-lucro {
+    display: block;
+    font-size: 0.85rem;
+    color: var(--success);
+}
+
+.shp-prejuizo {
+    display: block;
+    font-size: 0.85rem;
+    color: var(--danger);
+}
+
+.shp-margem-topo {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+}
+
+/* Métrica de layout: largura do campo de alíquota, curto por conter só "12,00". */
+.shp-margem-topo .ic-input,
+.shp-margem-topo input {
+    max-width: 7rem;
+}
+
+.shp-margem-acao {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 1rem;
+}
+
+/* ── Visão líquida: mesmo desenho do painel da Amazon ─────────────── */
+
+.shp-numeros {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 1rem;
+}
+
+.shp-num-rotulo {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.shp-num-valor {
+    font-size: 1.4rem;
+    font-weight: 700;
+    color: var(--text-title);
+    margin-top: 0.2rem;
+}
+
+.shp-num-nota {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin-top: 0.25rem;
+}
+
+.shp-nota {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin-top: 0.5rem;
+}
+
+.shp-nota.is-alerta {
+    color: var(--warning);
+}
+
+.shp-liquido-lista {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    margin-top: 1rem;
+}
+
+/* Métrica de layout: largura mínima do nome antes da coluna do valor. */
+.shp-liquido-item {
+    display: grid;
+    grid-template-columns: minmax(120px, 1fr) auto;
+    column-gap: 0.75rem;
+    row-gap: 0.4rem;
+    align-items: center;
+    width: 100%;
+}
+
+.shp-liquido-nome {
+    font-weight: 600;
+    color: var(--text-title);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-decoration: none;
+}
+
+a.shp-liquido-nome:hover,
+a.shp-liquido-nome:focus-visible {
+    text-decoration: underline;
+}
+
+.shp-liquido-vendas {
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--text-muted);
+    margin-left: 0.5rem;
+}
+
+.shp-liquido-valor {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    font-size: 0.9rem;
+    font-weight: 700;
+    text-align: right;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.shp-liquido-valor:hover,
+.shp-liquido-valor:focus-visible {
+    text-decoration: underline;
+}
+
+.shp-liquido-valor.is-positivo { color: var(--success); }
+.shp-liquido-valor.is-negativo { color: var(--danger); }
+
+/* Métrica de layout: espessura da barra divergente e do traço central. */
+.shp-liquido-trilha {
+    grid-column: 1 / -1;
+    position: relative;
+    height: 8px;
+    background: var(--border);
+    border-radius: 999px;
+}
+
+.shp-liquido-meio {
+    position: absolute;
+    top: -3px;
+    bottom: -3px;
+    left: 50%;
+    width: 1px;
+    background: var(--text-muted);
+    opacity: 0.4;
+}
+
+.shp-liquido-barra {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-radius: 999px;
+}
+
+.shp-liquido-barra.is-positivo { left: 50%; background: var(--success); }
+.shp-liquido-barra.is-negativo { right: 50%; background: var(--danger); }
+
+/* ── Modal de detalhamento ────────────────────────────────────────── */
+
+.shp-modal-intro {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    margin-bottom: 1rem;
+}
+
+.shp-linha-modal {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--border);
+    font-size: 0.88rem;
+}
+
+.shp-linha-modal:first-child {
+    border-top: none;
+}
+
+.shp-linha-modal.is-total {
+    margin-top: 0.25rem;
+    padding-top: 0.65rem;
+    border-top: 2px solid var(--border);
+}
+
+.shp-linha-forte {
+    font-weight: 700;
+    color: var(--text-title);
+}
+
+.shp-linha-valor {
+    font-weight: 600;
+    color: var(--text-body);
+}
+
+.shp-linha-valor.is-forte {
+    font-weight: 700;
+    color: var(--text-title);
+}
+
+/* ── Cadastro de custo, recolhido ─────────────────────────────────── */
+
+.shp-detalhe summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text-title);
+}
+
+.shp-detalhe-corpo {
+    margin-top: 1rem;
+}
+
+/* Detalhamento das tarifas, separado do bloco da conta final. */
+.shp-modal-bloco {
+    margin-bottom: 1rem;
+}
+
+.shp-margem-botoes {
+    display: flex;
+    gap: 0.5rem;
+}
+
+/* Margem % ao lado do valor líquido: herda a cor da linha (verde/vermelho)
+   e fica menor, pra ler como complemento e não competir com o R$. */
+.shp-linha-margem {
+    margin-left: 0.4rem;
+    font-size: 0.82em;
+    opacity: 0.85;
+}
+
+/* Margem % abaixo do total, na mesma coluna: a linha do produto já é larga,
+   e o percentual lado a lado empurraria o nome. Herda a cor verde/vermelha. */
+.shp-liquido-margem {
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    opacity: 0.85;
 }

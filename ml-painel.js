@@ -1,27 +1,22 @@
 // @ts-check
 /**
- * Painel do Mercado Livre: a visão geral da conta em uma tela.
+ * Painel do Mercado Livre: visão geral enxuta, no mesmo molde do painel da
+ * Amazon — quanto sobra líquido por anúncio (depois de comissão, frete,
+ * imposto, custo e Ads) e o gasto com publicidade, sem gráfico, sem lista de
+ * tarefas e sem reputação (removidos a pedido do usuário, que achou a versão
+ * anterior poluída).
  *
- * Os números da conta vêm de /api/ml-market?action=resumo, que lê os pedidos e
- * o perfil direto no Mercado Livre. O bloco "precisa de você hoje" reaproveita
- * os monitores que o site já mantém (avaliações, catálogos, promoções e
- * patrocinados), que leem do nosso banco e respondem rápido.
- *
- * A conta do faturamento sai dos PEDIDOS PAGOS do período, que é o que o
- * vendedor vê no extrato — não de métrica agregada do ML. O período anterior,
- * do mesmo tamanho, vem na mesma leitura: é o que permite dizer "cresceu 12%".
- *
- * O lucro por anúncio junta duas fontes: o servidor devolve o preço, a comissão
- * e o frete REAIS das vendas; o custo do produto e o imposto são do vendedor
- * (os mesmos que o painel de Patrocinados usa) e a conta é refeita aqui a cada
- * custo digitado, sem voltar ao Mercado Livre.
+ * Os números da conta vêm de /api/ml-market?action=resumo (pedidos pagos do
+ * período, preço/comissão/frete reais por anúncio). O gasto com Ads vem do
+ * mesmo cache que o painel de Patrocinados usa (ml-reviews.js?resource=ads-
+ * painel) — período PRÓPRIO, pode não bater com o período de vendas
+ * escolhido aqui; por isso o card de Ads mostra o período real dele.
  */
 import {
-  Card, Stat, Badge, Button, Input, SegmentedControl, Alert, EmptyState, DataTable, h,
+  Card, Button, Input, SegmentedControl, Alert, EmptyState, DataTable, h,
 } from './design-system/components/index.js';
 // A conta de margem pós-ads é a mesma do painel de Patrocinados — importada
-// em vez de duplicada, porque os dois são módulo ES. A do Catálogo não dá
-// para importar: app.js não é módulo (ver margemCatalogoItem abaixo).
+// em vez de duplicada, porque os dois são módulo ES.
 import { contaDoAnuncio } from './patrocinados-regras.js';
 
 /**
@@ -30,25 +25,14 @@ import { contaDoAnuncio } from './patrocinados-regras.js';
  *   conversao: number | null, full: boolean | null, freteGratis: boolean | null, estoque: number | null, link: string | null,
  *   precoMedio: number | null, comissaoUn: number | null, freteUn: number | null, freteAmostras: number,
  *   velocidade: number, diasDeEstoque: number | null }} ItemVendido
- * @typedef {{ id: string, titulo: string, estoque: number, velocidade: number, diasRestantes: number, link: string | null }} EstoqueEmRisco
- * @typedef {{ id: string, titulo: string, preco: number, estoque: number, link: string | null }} ItemParado
  * @typedef {{
  *   versao?: number,
  *   periodo: { de: string, ate: string, dias: number },
  *   anterior: { de: string, ate: string },
- *   conta: { nickname: string | null, reputacao: string | null, mercadoLider: string | null, vendasConcluidas: number | null,
- *     reclamacoes: number | null, atrasos: number | null, cancelamentos: number | null } | null,
- *   vendas: { receita: number, unidades: number, pedidos: number, ticket: number | null, porDia: DiaDeVenda[],
- *     porDiaSemana: number[], porHora: number[], topItens: ItemVendido[], parcial: boolean, cancelados: number | null,
- *     clientes: { total: number, recorrentes: number }, anunciosPara80: number | null, anunciosQueVenderam: number },
- *   comparacao: { receita: number | null, unidades: number | null, pedidos: number | null, ticket: number | null, receitaAnterior: number },
- *   projecao: { mes: number, ateAgora: number, diaDoMes: number, diasNoMes: number } | null,
+ *   vendas: { receita: number, unidades: number, pedidos: number, ticket: number | null, topItens: ItemVendido[], parcial: boolean },
+ *   comparacao: { receita: number | null, unidades: number | null, pedidos: number | null, ticket: number | null },
  *   visitas: number | null, conversao: number | null,
- *   anuncios: { ativos: number | null, pausados: number | null, semVenda: number, semVendaExemplos: ItemParado[] },
- *   perguntasSemResposta: number | null, estoqueEmRisco: EstoqueEmRisco[],
  * }} Resumo
- * @typedef {{ avaliacoes: number, catalogo: number, promocoes: number, patrocinados: number,
- *   catalogoItens: Array<{ ml_item_id: string, status: string }> | null }} Pendencias
  * @typedef {{ margemUn: number, margemPct: number, lucro: number }} ContaDoItem
  */
 
@@ -61,25 +45,21 @@ const VERSAO = 3;
 // várias consultas ao Mercado Livre.
 const CACHE_MINUTOS = 30;
 const PERIODOS = [7, 30, 60, 90];
-// Abaixo destes dias de estoque o anúncio está perto de acabar.
-const DIAS_CRITICO = 3;
 
-// Mesmos caches que a aba Catálogo e a de Patrocinados mantêm (6h). O Painel
-// os lê E os preenche sozinho ao abrir (ver buscarMargemCatalogo/
-// buscarPainelAdsSeNecessario): o vendedor pediu os dois blocos sempre
-// carregados, sem precisar visitar as outras abas primeiro. Dentro da
-// validade de 6h, abrir o Painel de novo não refaz a consulta ao ML.
-const CACHE_CATALOGO_MARGEM = 'impoclick-catalog-margem';
+// Mesmo cache de 6h que o painel de Patrocinados mantém — só se LÊ aqui; se
+// não existir ainda, buscarPainelAdsSeNecessario() pede uma vez.
 const CACHE_ADS_PAINEL = 'impoclick-ads-painel';
-const CACHE_HORAS_MARGEM = 6;
+const CACHE_HORAS_ADS = 6;
 
-/** @type {{ resumo: Resumo | null, pendencias: Pendencias | null, em: number | null, carregando: boolean, erro: string | null,
+/** @type {{ resumo: Resumo | null, em: number | null, carregando: boolean, erro: string | null,
  *   dias: number, custos: Record<string, number>, impostoPct: number, erroCustos: string | null, custosCarregados: boolean,
- *   catalogoMargemCarregando: boolean, adsPainelCarregando: boolean }} */
+ *   ads: { carregando: boolean, painel: any | null },
+ *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null } }} */
 const estado = {
-  resumo: null, pendencias: null, em: null, carregando: false, erro: null,
+  resumo: null, em: null, carregando: false, erro: null,
   dias: 30, custos: {}, impostoPct: 0, erroCustos: null, custosCarregados: false,
-  catalogoMargemCarregando: false, adsPainelCarregando: false,
+  ads: { carregando: false, painel: null },
+  ui: { custoAberto: false, anunciosAberto: false, detalheId: null },
 };
 
 // ── Formatação ────────────────────────────────────────────────────────
@@ -88,41 +68,16 @@ const estado = {
 const num = (v, casas = 0) => (Number(v) || 0).toLocaleString('pt-BR', { minimumFractionDigits: casas, maximumFractionDigits: casas });
 /** @param {number | null} v */
 const reais = (v) => (v == null ? '—' : 'R$ ' + num(v, 2));
-/** Sem centavos, para o número grande do cartão. @param {number | null} v */
-const reaisCurto = (v) => (v == null ? '—' : 'R$ ' + num(v));
-/** Com o mesmo sinal de menos em tudo: "−R$ 1.234". @param {number} v */
-const dinheiroCurto = (v) => (v < 0 ? '−' : '') + 'R$ ' + num(Math.abs(v));
 /** @param {number} v */
 const dinheiro = (v) => (v < -0.005 ? '−' : '') + 'R$ ' + num(Math.abs(v), 2);
-/** @param {number | null} v @param {number} [casas] */
-const pct = (v, casas = 2) => (v == null ? '—' : num(v * 100, casas).replace('-', '−') + '%');
-/** Variação com sinal: "+12%" / "−8%". @param {number | null} v */
-const variacao = (v) => (v == null ? null : (v > 0 ? '+' : v < 0 ? '−' : '') + num(Math.abs(v) * 100) + '%');
+// Margem SOBRE O PREÇO DE VENDA (o que sobra do que entrou) — mantém o sinal:
+// prejuízo aparece como −12,4%, nunca em módulo.
+/** @param {number | null | undefined} v */
+const margemPct = (v) => (v == null ? '—' : `${(v * 100).toFixed(1).replace('.', ',').replace('-', '−')}%`);
+/** @param {number} gasto @param {number} vendas */
+const acos = (gasto, vendas) => (vendas > 0 ? num((gasto / vendas) * 100) + '%' : '—');
 /** @param {string} iso "AAAA-MM-DD" */
 const diaCurto = (iso) => iso.slice(8, 10) + '/' + iso.slice(5, 7);
-/** @param {number} n @param {string} um @param {string} varios */
-const plural = (n, um, varios) => num(n) + ' ' + (n === 1 ? um : varios);
-/** Só a palavra, sem o número: nas tarefas quem conta é o selo ao lado. */
-const palavra = (/** @type {number} */ n, /** @type {string} */ um, /** @type {string} */ varios) => (n === 1 ? um : varios);
-/** "3 dias", "1 dia", "menos de 1 dia". @param {number} d */
-const diasTexto = (d) => (d < 1 ? 'menos de 1 dia' : plural(Math.round(d), 'dia', 'dias'));
-/** Classe do valor pelo sinal: o "−" já diz, a cor só reforça. @param {number | null} v */
-const tomDoValor = (v) => (v == null ? '' : v < -0.005 ? ' mlp-ruim' : v > 0.005 ? ' mlp-bom' : '');
-
-const SEMANA = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
-
-// Os cinco níveis do termômetro do Mercado Livre, na ordem dele.
-const REPUTACAO = /** @type {Record<string, { rotulo: string, tom: 'danger' | 'warning' | 'success' | 'neutral' }>} */ ({
-  '1_red': { rotulo: 'Vermelho', tom: 'danger' },
-  '2_orange': { rotulo: 'Laranja', tom: 'warning' },
-  '3_yellow': { rotulo: 'Amarelo', tom: 'warning' },
-  '4_light_green': { rotulo: 'Verde claro', tom: 'success' },
-  '5_green': { rotulo: 'Verde', tom: 'success' },
-});
-
-const MERCADO_LIDER = /** @type {Record<string, string>} */ ({
-  silver: 'MercadoLíder', gold: 'MercadoLíder Gold', platinum: 'MercadoLíder Platinum',
-});
 
 const api = () => /** @type {any} */ (window).mlApiFetch;
 const banco = () => /** @type {any} */ (window).db;
@@ -144,23 +99,6 @@ function lerCache(dias) {
   return null;
 }
 
-/** Os quatro monitores que o site já mantém, em paralelo. Falha de um não derruba os outros. */
-async function buscarPendencias() {
-  const chamar = api();
-  if (typeof chamar !== 'function') return null;
-  const [av, cat, promo, ads] = await Promise.all([
-    chamar('/api/ml-reviews'), chamar('/api/ml-reviews?resource=catalog'),
-    chamar('/api/ml-reviews?resource=promotions'), chamar('/api/ml-reviews?resource=ads'),
-  ]);
-  const contar = (/** @type {any} */ r) => (r && Number.isFinite(Number(r.unreadCount)) ? Number(r.unreadCount) : 0);
-  return {
-    avaliacoes: contar(av), catalogo: contar(cat), promocoes: contar(promo), patrocinados: contar(ads),
-    // Lista completa (não só a contagem de novidades): usada para achar quem
-    // está "Ganhando" e cruzar com a margem calculada lá, em catalogoEmPrejuizo.
-    catalogoItens: cat && Array.isArray(cat.items) ? cat.items : null,
-  };
-}
-
 async function buscar() {
   const chamar = api();
   if (typeof chamar !== 'function' || estado.carregando) return;
@@ -169,9 +107,9 @@ async function buscar() {
   estado.erro = null;
   desenhar();
 
-  // Até 60 s: o resumo lê pedidos de dois períodos, perfil, perguntas, visitas,
-  // estoque, o frete dos envios e os anúncios sem venda.
-  const [resumo, pendencias] = await Promise.all([chamar('/api/ml-market?action=resumo&dias=' + dias, 60000), buscarPendencias()]);
+  // Até 60 s: o resumo lê pedidos de dois períodos, o preço, a comissão e o
+  // frete reais de cada anúncio.
+  const resumo = await chamar('/api/ml-market?action=resumo&dias=' + dias, 60000);
   estado.carregando = false;
 
   // O vendedor trocou o período no meio da busca: o que chegou é de outro.
@@ -185,9 +123,8 @@ async function buscar() {
     return;
   }
   estado.resumo = resumo;
-  estado.pendencias = pendencias;
   estado.em = Date.now();
-  try { localStorage.setItem(CACHE + '-' + dias, JSON.stringify({ em: estado.em, resumo, pendencias })); } catch { /* sem armazenamento */ }
+  try { localStorage.setItem(CACHE + '-' + dias, JSON.stringify({ em: estado.em, resumo })); } catch { /* sem armazenamento */ }
   desenhar();
 }
 
@@ -238,7 +175,6 @@ function trocarPeriodo(dias) {
   const guardado = lerCache(dias);
   if (guardado) {
     estado.resumo = guardado.resumo;
-    estado.pendencias = guardado.pendencias;
     estado.em = guardado.em;
     desenhar();
     return;
@@ -249,136 +185,52 @@ function trocarPeriodo(dias) {
   buscar();
 }
 
-// ── Catálogo e Patrocinados em prejuízo ──────────────────────────────
+// ── Ads (Patrocinados) ───────────────────────────────────────────────
 //
-// As duas telas já calculam margem real por anúncio e guardam o resultado em
-// cache (6h): aqui só se lê esse cache e conta quem está no negativo, para
-// aparecer em "Precisa de você hoje". Sem cache ainda (vendedor nunca abriu
-// aquela aba, ou já venceu), devolve null — e oQueFaltou() explica o porquê
-// em vez de a tarefa simplesmente não aparecer.
+// Mesmo cache de 6h que o painel de Patrocinados mantém (buscarPainel em
+// patrocinados.js) — aqui só se LÊ; se ainda não existir, pede uma vez.
 
-/** @returns {Record<string, any> | null} */
-function lerMargemCatalogo() {
-  try {
-    const c = JSON.parse(localStorage.getItem(CACHE_CATALOGO_MARGEM) || 'null');
-    if (c && c.porItem && Date.now() - c.em < CACHE_HORAS_MARGEM * 3600000) return c.porItem;
-  } catch { /* sem cache ou ilegível — trata como ainda não calculado */ }
-  return null;
-}
-
-/**
- * A mesma conta de contaMargemCatalogo (app.js): preço − comissão − frete −
- * imposto − custo − ads. Duplicada de propósito: app.js não é módulo ES e
- * não dá para importar dele (ver o comentário da importação de contaDoAnuncio).
- * @param {any} margem @param {number | undefined} custoUn @param {number} impostoPct @returns {number | null}
- */
-function margemCatalogoItem(margem, custoUn, impostoPct) {
-  if (!margem || margem.comissaoUn == null || custoUn == null || !(margem.preco > 0)) return null;
-  const imposto = margem.preco * ((impostoPct || 0) / 100);
-  return margem.preco - margem.comissaoUn - (margem.freteUn || 0) - imposto - custoUn - (margem.adsUn || 0);
-}
-
-/** @param {Pendencias | null} p @returns {{ quantos: number } | null} */
-function catalogoEmPrejuizo(p) {
-  if (!p || !p.catalogoItens) return null;
-  const margens = lerMargemCatalogo();
-  if (!margens) return null;
-  let quantos = 0;
-  for (const item of p.catalogoItens) {
-    if (item.status !== 'winning') continue;
-    const v = margemCatalogoItem(margens[item.ml_item_id], estado.custos[item.ml_item_id], estado.impostoPct);
-    if (v != null && v < 0) quantos += 1;
-  }
-  return { quantos };
-}
-
-/** @returns {{ anuncios: any[] } | null} */
-/** Devolve o painel do cache, do jeito que veio (ok ou não) — quem decide o que fazer com cada motivo é patrocinadosEmPrejuizo. */
+/** @returns {any | null} */
 function lerPainelAds() {
   try {
     const c = JSON.parse(localStorage.getItem(CACHE_ADS_PAINEL) || 'null');
-    if (c && c.painel && Date.now() - c.em < CACHE_HORAS_MARGEM * 3600000) return c.painel;
+    if (c && c.painel && Date.now() - c.em < CACHE_HORAS_ADS * 3600000) return c.painel;
   } catch { /* sem cache ou ilegível — trata como ainda não calculado */ }
   return null;
 }
 
-// Conta sem Product Ads, ou nunca anunciou: não é erro, é "zero anúncios em
-// prejuízo" — e esse resultado vale os mesmos 6h, senão o Painel bateria no
-// Mercado Livre de novo a cada abertura só para ouvir "sem anúncio" de novo.
-const ADS_SEM_CAMPANHA = ['sem_publicidade', 'sem_anunciante'];
-
-/** @returns {{ quantos: number } | null} */
-function patrocinadosEmPrejuizo() {
-  const painel = lerPainelAds();
-  if (!painel) return null;
-  if (!painel.ok) return ADS_SEM_CAMPANHA.includes(painel.motivo) ? { quantos: 0 } : null;
-  // margemMinimaPct não entra na conta de lucroPosAds (só no ROAS alvo, que
-  // não é usado aqui) — qualquer valor serve.
-  let quantos = 0;
-  for (const a of painel.anuncios || []) {
-    const c = contaDoAnuncio(a, { custoUn: estado.custos[a.itemId], impostoPct: estado.impostoPct, margemMinimaPct: 10 });
-    if (c.lucroPosAds != null && c.lucroPosAds < 0) quantos += 1;
-  }
-  return { quantos };
-}
-
-/** Abre o Catálogo já na aba "Prejuízo", em vez de cair na "Ganhando". */
-function irParaCatalogoPrejuizo() {
-  irPara('view-catalog');
-  setTimeout(() => {
-    const botao = document.getElementById('catalog-tab-btn-prejuizo');
-    if (botao instanceof HTMLElement) botao.click();
-  }, 0);
-}
-
-/**
- * Mesma consulta do botão "Calcular margem" da aba Catálogo
- * (carregarMargemCatalogo em app.js), disparada sozinha ao abrir o Painel.
- * Só roda se o cache de 6h estiver vencido ou nunca ter existido — reabrir o
- * Painel dentro da validade não bate no Mercado Livre de novo.
- */
-async function buscarMargemCatalogo() {
-  if (estado.catalogoMargemCarregando || lerMargemCatalogo()) return;
-  const chamar = api();
-  if (typeof chamar !== 'function') return;
-  estado.catalogoMargemCarregando = true;
-  desenhar();
-  // Até 60 s: o servidor consulta comissão, frete e publicidade por anúncio.
-  const r = await chamar('/api/ml-reviews?resource=catalog-margem', 60000);
-  estado.catalogoMargemCarregando = false;
-  if (r && Array.isArray(r.itens)) {
-    const porItem = /** @type {Record<string, any>} */ ({});
-    for (const it of r.itens) porItem[it.mlItemId] = it;
-    try { localStorage.setItem(CACHE_CATALOGO_MARGEM, JSON.stringify({ em: Date.now(), porItem })); } catch { /* sem armazenamento */ }
-  }
-  desenhar();
-}
-
-/**
- * Mesma consulta de buscarPainel em patrocinados.js, disparada sozinha ao
- * abrir o Painel. Mesma regra de cache de 6h de buscarMargemCatalogo.
- */
 async function buscarPainelAdsSeNecessario() {
-  if (estado.adsPainelCarregando || lerPainelAds()) return;
+  if (estado.ads.carregando || lerPainelAds()) { desenhar(); return; }
   const chamar = api();
   if (typeof chamar !== 'function') return;
-  estado.adsPainelCarregando = true;
+  estado.ads.carregando = true;
   desenhar();
   // Até 60 s: o servidor lê anúncios, campanhas, pedidos e envios do ML.
   const r = await chamar('/api/ml-reviews?resource=ads-painel', 60000);
-  estado.adsPainelCarregando = false;
+  estado.ads.carregando = false;
   if (r) {
     try { localStorage.setItem(CACHE_ADS_PAINEL, JSON.stringify({ em: Date.now(), painel: r })); } catch { /* sem armazenamento */ }
   }
+  estado.ads.painel = lerPainelAds();
   desenhar();
+}
+
+// Conta sem Product Ads, ou nunca anunciou: não é erro.
+const ADS_SEM_CAMPANHA = ['sem_publicidade', 'sem_anunciante'];
+
+/** @returns {Map<string, any>} anúncio do painel de Ads, por itemId */
+function mapaAnunciosAds() {
+  const painel = lerPainelAds();
+  const mapa = new Map();
+  if (painel && painel.ok) for (const a of painel.anuncios || []) if (a.itemId) mapa.set(a.itemId, a);
+  return mapa;
 }
 
 // ── Lucro por anúncio ─────────────────────────────────────────────────
 
 /**
  * A mesma conta do painel de Patrocinados: preço − comissão − frete − imposto
- * − custo. É o lucro ANTES do gasto com anúncio: o custo de Patrocinados por
- * produto fica na aba dele.
+ * − custo. É o lucro ANTES do gasto com anúncio.
  * @param {ItemVendido} i @returns {ContaDoItem | null}
  */
 function contaDoItem(i) {
@@ -389,260 +241,228 @@ function contaDoItem(i) {
   return { margemUn, margemPct: margemUn / i.precoMedio, lucro: margemUn * i.unidades };
 }
 
-/** Soma dos anúncios com custo cadastrado e quanto do faturamento eles cobrem. @param {Resumo} r */
-function lucroEstimado(r) {
-  let total = 0;
-  let coberto = 0;
-  let quantos = 0;
+// Junta o pré-Ads (contaDoItem, do período de vendas escolhido) com o pós-Ads
+// (contaDoAnuncio, do período PRÓPRIO do painel de Ads) quando o item tiver
+// anúncio patrocinado — mesma ideia do resumoLiquidoMargem() do painel da
+// Amazon, mas sem a complicação de amostra parcial (o resumo do ML já vem
+// completo, não paginado aos poucos).
+/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, temAlgumAds: boolean }} */
+function resumoLiquidoMl() {
+  const r = /** @type {Resumo} */ (estado.resumo);
+  const mapaAds = mapaAnunciosAds();
+  const linhas = [];
+  let temAlgumAds = false;
+
   for (const i of r.vendas.topItens) {
     const c = contaDoItem(i);
     if (!c) continue;
-    total += c.lucro;
-    coberto += i.receita;
-    quantos += 1;
+    const anuncio = mapaAds.get(i.id);
+    let lucroTotal = c.lucro;
+    let lucroPct = c.margemPct;
+    let temAds = false;
+    if (anuncio) {
+      const contaAds = contaDoAnuncio(anuncio, { custoUn: estado.custos[i.id], impostoPct: estado.impostoPct, margemMinimaPct: 10 });
+      if (contaAds.lucroPosAds != null && anuncio.metricas.investimento > 0) {
+        lucroTotal = contaAds.lucroPosAds;
+        lucroPct = contaAds.margemPosAdsPct != null ? contaAds.margemPosAdsPct : lucroPct;
+        temAds = true;
+        temAlgumAds = true;
+      }
+    }
+    linhas.push({ id: i.id, titulo: i.titulo, link: i.link, unidades: i.unidades, lucroTotal, lucroPct, temAds });
   }
-  return quantos ? { total, quantos, cobertura: r.vendas.receita > 0 ? coberto / r.vendas.receita : 0 } : null;
-}
 
-// ── Exportação ────────────────────────────────────────────────────────
-
-/**
- * Baixa um CSV que o Excel brasileiro abre certo: ponto e vírgula, vírgula
- * decimal e BOM para os acentos. Texto que começa com = + - @ ganha um
- * apóstrofo: título de anúncio vem de fora, e uma planilha executaria isso
- * como fórmula.
- * @param {string} nome @param {string[]} cabecalho @param {Array<Array<string | number | null>>} linhas
- */
-function baixarCsv(nome, cabecalho, linhas) {
-  /** @param {string | number | null} v */
-  const celula = (v) => {
-    if (v == null) return '';
-    if (typeof v === 'number') return String(Math.round(v * 100) / 100).replace('.', ',');
-    const t = /^[=+\-@\t\r]/.test(v) ? "'" + v : v;
-    return /[";\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
+  const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
+  return {
+    vendasTotais: r.vendas.unidades, pedidos: r.vendas.pedidos, linhas, liquidoTotal, noPrejuizo,
+    semCustoCount: r.vendas.topItens.length - linhas.length, temAlgumAds,
   };
-  const corpo = [cabecalho, ...linhas].map((l) => l.map(celula).join(';')).join('\r\n');
-  const blob = new Blob(['﻿' + corpo], { type: 'text/csv;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = nome;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-/** @param {Resumo} r */
-function exportarAnuncios(r) {
-  baixarCsv(`impoclick-anuncios-${r.periodo.de}-a-${r.periodo.ate}.csv`,
-    ['Anúncio', 'Código', 'Unidades', 'Visitas', 'Conversão (%)', 'Faturamento', 'Preço médio', 'Comissão por unidade',
-      'Frete por unidade', 'Custo por unidade', 'Lucro', 'Margem (%)', 'Estoque', 'Dias de estoque', 'Full', 'Frete grátis'],
-    r.vendas.topItens.map((i) => {
-      const c = contaDoItem(i);
-      return [i.titulo, i.id, i.unidades, i.visitas, i.conversao == null ? null : i.conversao * 100, i.receita, i.precoMedio,
-        i.comissaoUn, i.freteUn, estado.custos[i.id] == null ? null : estado.custos[i.id], c ? c.lucro : null,
-        c ? c.margemPct * 100 : null, i.estoque, i.diasDeEstoque, i.full == null ? null : (i.full ? 'Sim' : 'Não'),
-        i.freteGratis == null ? null : (i.freteGratis ? 'Sim' : 'Não')];
-    }));
-}
+// ── Tela ─────────────────────────────────────────────────────────────
 
-/** @param {Resumo} r */
-function exportarDias(r) {
-  baixarCsv(`impoclick-faturamento-por-dia-${r.periodo.de}-a-${r.periodo.ate}.csv`,
-    ['Data', 'Faturamento'],
-    r.vendas.porDia.map((d) => [d.dia.slice(8, 10) + '/' + d.dia.slice(5, 7) + '/' + d.dia.slice(0, 4), d.receita]));
-}
-
-// ── Blocos da tela ────────────────────────────────────────────────────
-
-/** @param {Resumo} r */
-function numeros(r) {
-  const v = r.vendas;
-  const c = r.comparacao || {};
-  const lucro = lucroEstimado(r);
-
-  /**
-   * @param {string} rotulo @param {string} valor @param {number | null} delta @param {string} nota
-   */
-  const cartao = (rotulo, valor, delta, nota) => Card({ compact: true, children: [
-    Stat({
-      label: rotulo, size: 'sm', value: valor,
-      delta: variacao(delta) || undefined,
-      deltaDirection: delta == null || Math.abs(delta) < 0.005 ? 'flat' : delta > 0 ? 'up' : 'down',
-      deltaNote: delta == null ? undefined : 'vs. período anterior',
-    }),
-    h('p', { className: 'mlp-nota' }, nota),
+/** @param {string} rotulo @param {string} valor @param {string} [cor] @param {string} [nota] */
+function cartaoNumero(rotulo, valor, cor, nota) {
+  return Card({ compact: true, children: [
+    h('div', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', fontWeight: '600' } }, rotulo),
+    h('div', { style: { fontSize: '1.4rem', fontWeight: '700', color: cor || 'var(--text-title)', marginTop: '0.2rem' } }, valor),
+    nota && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.25rem' } }, nota),
   ] });
-
-  return h('div', { className: 'mlp-numeros' },
-    cartao('Faturamento', reaisCurto(v.receita), c.receita, 'Média de ' + reais(v.receita / r.periodo.dias) + ' por dia.'),
-    lucro
-      ? cartao('Lucro estimado', dinheiroCurto(lucro.total), null,
-        'Nos ' + plural(lucro.quantos, 'anúncio com custo', 'anúncios com custo') + ' (' + num(lucro.cobertura * 100)
-        + '% do faturamento), antes do gasto com Patrocinados.')
-      : cartao('Lucro estimado', '—', null, 'Digite o custo dos produtos na tabela de anúncios para ver o lucro depois de comissão, frete e imposto.'),
-    cartao('Unidades vendidas', num(v.unidades), c.unidades, plural(v.pedidos, 'pedido pago', 'pedidos pagos') + ' no período.'),
-    cartao('Ticket médio', reais(v.ticket), c.ticket, 'Valor médio de cada pedido.'),
-    cartao('Conversão', pct(r.conversao), null,
-      r.visitas == null ? 'O ML não devolveu as visitas agora.' : num(r.visitas) + ' visitas nos seus anúncios.'),
-    r.projecao
-      ? Card({ compact: true, children: [
-        Stat({ label: 'Projeção do mês', size: 'sm', value: reaisCurto(r.projecao.mes) }),
-        h('p', { className: 'mlp-nota' }, reais(r.projecao.ateAgora) + ' até o dia ' + r.projecao.diaDoMes
-          + '; no mesmo ritmo, fecha assim no dia ' + r.projecao.diasNoMes + '.'),
-      ] })
-      : null);
 }
 
-/**
- * Faturamento por dia. Barra por dia, uma cor só (é magnitude, não categoria),
- * com o valor no title de cada barra e rótulos espaçados — trinta rótulos não
- * cabem e viram borrão.
- * @param {Resumo} r
- */
-function grafico(r) {
-  const serie = r.vendas.porDia;
-  const maior = Math.max(...serie.map((d) => d.receita), 0);
-  const melhor = serie.findIndex((d) => d.receita === maior && maior > 0);
-  const media = r.vendas.receita / r.periodo.dias;
-  const passo = r.periodo.dias > 45 ? 10 : r.periodo.dias > 20 ? 5 : 1;
+// Card de topo: resumo em números + lista ordenada (pior primeiro) com barra
+// colorida por anúncio — mesma resposta visual que o painel da Amazon dá para
+// "estou perdendo dinheiro?".
+/** @param {Resumo} r */
+function blocoVisaoLiquidaMl(r) {
+  if (!r.vendas.topItens.length) {
+    return Card({
+      eyebrow: 'Mercado Livre · visão geral',
+      title: 'Quanto está sobrando líquido',
+      children: EmptyState({ icon: 'calculate', title: 'Nenhuma venda no período', children: 'Sem vendas não há preço nem comissão real para calcular.' }),
+    });
+  }
 
-  const barras = serie.map((d, i) => h('div', {
-    className: 'mlp-barra' + (i === melhor ? ' is-melhor' : ''),
-    attrs: { title: diaCurto(d.dia) + ': ' + reais(d.receita) },
-  },
-  // Dia sem venda ainda mostra um traço: some do gráfico seria confundido
-  // com "sem dado".
-  h('span', { style: { height: Math.max(2, (d.receita / maior) * 100) + '%' } })));
+  const res = resumoLiquidoMl();
+  if (!res.linhas.length) {
+    return Card({
+      eyebrow: 'Mercado Livre · visão geral',
+      title: 'Quanto está sobrando líquido',
+      children: EmptyState({
+        icon: 'calculate',
+        title: 'Cadastre o custo dos produtos',
+        children: 'Abra "Cadastrar custo por produto" abaixo e preencha o custo de cada um pra ver aqui o líquido real, já descontando comissão, frete, imposto e Ads.',
+      }),
+    });
+  }
 
-  const rotulos = serie.map((d, i) => h('span', {}, i % passo === 0 || i === serie.length - 1 ? diaCurto(d.dia) : ''));
+  const maxAbs = Math.max(...res.linhas.map((l) => Math.abs(l.lucroTotal)), 1);
+  const ordenado = [...res.linhas].sort((a, b) => a.lucroTotal - b.lucroTotal);
 
-  return Card({
-    eyebrow: 'Últimos ' + r.periodo.dias + ' dias',
-    title: 'Faturamento por dia',
-    action: Button({ variant: 'ghost', size: 'sm', iconLeft: 'download', children: 'Exportar CSV', on: { click: () => exportarDias(r) } }),
-    children: maior > 0
-      ? [
-        h('div', { className: 'mlp-grafico', attrs: { role: 'img', 'aria-label': 'Faturamento por dia; melhor dia: ' + diaCurto(serie[melhor].dia) + ', ' + reais(maior) } },
-          // A linha da média mostra o dia ruim sem precisar contar barra a barra.
-          h('span', { className: 'mlp-media', style: { bottom: (media / maior) * 100 + '%' }, attrs: { title: 'Média do período: ' + reais(media) } }),
-          barras),
-        h('div', { className: 'mlp-grafico-eixo' }, rotulos),
-        h('p', { className: 'mlp-nota' }, 'Melhor dia: ' + diaCurto(serie[melhor].dia) + ' com ' + reais(maior)
-          + '. A linha pontilhada é a média de ' + reais(media) + ' por dia.'),
-      ]
-      : h('p', { className: 'mlp-texto' }, 'Nenhuma venda paga no período.'),
-  });
-}
-
-/**
- * Quando a loja vende: por dia da semana e por hora. É o corte que diz quando
- * anunciar, publicar e ficar de olho nas perguntas.
- * @param {Resumo} r
- */
-function quandoVende(r) {
-  const semana = r.vendas.porDiaSemana || [];
-  const horas = r.vendas.porHora || [];
-  if (!semana.some((n) => n > 0)) return null;
-
-  const maiorSemana = Math.max(...semana);
-  const maiorHora = Math.max(...horas);
-  const melhorDia = semana.indexOf(maiorSemana);
-  const melhorHora = horas.indexOf(maiorHora);
-
-  /** @param {number[]} dados @param {(i: number) => string} rotulo @param {(i: number) => string} dica */
-  const mini = (dados, rotulo, dica) => {
-    const maior = Math.max(...dados, 1);
-    return h('div', { className: 'mlp-mini' },
-      h('div', { className: 'mlp-mini-barras' }, dados.map((n, i) => h('div', {
-        className: 'mlp-barra' + (n === maior && n > 0 ? ' is-melhor' : ''),
-        attrs: { title: dica(i) + ': ' + plural(n, 'pedido', 'pedidos') },
-      }, h('span', { style: { height: Math.max(2, (n / maior) * 100) + '%' } })))),
-      h('div', { className: 'mlp-mini-eixo' }, dados.map((_, i) => h('span', {}, rotulo(i)))));
-  };
+  const lista = h('div', { className: 'amp-liquido-lista' }, ordenado.map((l) => {
+    const positivo = l.lucroTotal >= 0;
+    const largura = Math.max(2, Math.round((Math.abs(l.lucroTotal) / maxAbs) * 50));
+    const nomeTag = l.link
+      // Clicar no título abre o anúncio de verdade no Mercado Livre; o valor
+      // abre o detalhamento. Dois elementos clicáveis, não um só — <a> dentro
+      // de <button> seria HTML inválido.
+      ? h('a', { className: 'amp-liquido-sku', attrs: { href: l.link, target: '_blank', rel: 'noopener noreferrer', title: 'Abrir anúncio no Mercado Livre' } },
+        l.titulo, h('span', { className: 'amp-liquido-vendas' }, l.unidades + ' venda(s)'))
+      : h('span', { className: 'amp-liquido-sku' }, l.titulo, h('span', { className: 'amp-liquido-vendas' }, l.unidades + ' venda(s)'));
+    return h('div', { className: 'amp-liquido-item' },
+      nomeTag,
+      h('button', {
+        className: 'amp-liquido-valor is-' + (positivo ? 'positivo' : 'negativo'),
+        attrs: { type: 'button', 'aria-label': `Ver detalhamento do líquido de ${l.titulo}` },
+        on: { click: () => { estado.ui.detalheId = l.id; desenhar(); } },
+      },
+        (positivo ? '+ ' : '− ') + reais(Math.abs(l.lucroTotal)) + (l.temAds ? ' *' : ''),
+        h('span', { className: 'amp-liquido-margem' }, margemPct(l.lucroPct) + ' por unidade')),
+      h('div', { className: 'amp-liquido-trilha' },
+        h('div', { className: 'amp-liquido-meio' }),
+        h('div', { className: 'amp-liquido-barra is-' + (positivo ? 'positivo' : 'negativo'), style: { width: largura + '%' } })));
+  }));
 
   return Card({
-    eyebrow: 'Quando a sua loja vende',
-    title: 'Pedidos por dia da semana e por hora',
+    eyebrow: 'Mercado Livre · visão geral',
+    title: `Quanto está sobrando líquido (${r.periodo.dias} dias)`,
     children: [
-      h('div', { className: 'mlp-minis' },
-        h('div', {}, h('h4', { className: 'mlp-h4' }, 'Por dia da semana'), mini(semana, (i) => SEMANA[i], (i) => SEMANA[i])),
-        h('div', {}, h('h4', { className: 'mlp-h4' }, 'Por hora do dia'),
-          mini(horas, (i) => (i % 6 === 0 ? i + 'h' : ''), (i) => i + 'h às ' + (i + 1) + 'h'))),
-      h('p', { className: 'mlp-nota' }, 'Vende mais ' + (melhorDia === 0 || melhorDia === 6 ? 'no ' : 'na ') + SEMANA[melhorDia].toLowerCase()
-        + ' e por volta das ' + melhorHora + 'h, no horário de Brasília.'),
+      h('div', { className: 'amp-numeros' },
+        cartaoNumero('Vendas', String(res.vendasTotais)),
+        cartaoNumero('Pedidos', String(res.pedidos)),
+        cartaoNumero('Líquido total', (res.liquidoTotal >= 0 ? '+ ' : '− ') + reais(Math.abs(res.liquidoTotal)), res.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
+        cartaoNumero('No prejuízo', `${res.noPrejuizo} de ${res.linhas.length}`, res.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
+      lista,
+      h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.75rem' } }, 'Clique em um anúncio pra ver o detalhamento completo (preço, comissão, frete, imposto, custo e Ads).'),
+      res.semCustoCount > 0 && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.35rem' } },
+        `${res.semCustoCount} anúncio(s) sem custo cadastrado ficaram de fora dessa conta — preencha em "Cadastrar custo por produto" abaixo.`),
+      res.temAlgumAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.35rem' } },
+        '* já descontando Ads, no período PRÓPRIO do painel de Patrocinados (pode não ser o mesmo período de vendas escolhido acima).'),
     ],
   });
 }
 
+/** @param {string} label @param {string} valor @param {{ forte?: boolean, cor?: string, total?: boolean, sufixo?: string }} [opts] */
+function linhaDetalhe(label, valor, opts = {}) {
+  return h('div', { className: 'amp-linha-modal' + (opts.total ? ' is-total' : '') },
+    h('span', { style: opts.forte ? { fontWeight: '700', color: 'var(--text-title)' } : undefined }, label),
+    h('span', { style: { fontWeight: opts.forte ? '700' : '600', color: opts.cor || (opts.forte ? 'var(--text-title)' : 'var(--text-body)') } },
+      valor,
+      opts.sufixo && h('span', { className: 'amp-linha-margem' }, opts.sufixo)));
+}
+
+// Detalhamento completo do líquido por anúncio: preço, comissão, frete,
+// imposto, custo e, quando houver anúncio patrocinado, o gasto com Ads e
+// quanto da venda veio atribuída a ele.
+function modalDetalheMl() {
+  const id = estado.ui.detalheId;
+  if (!id) return null;
+  const r = /** @type {Resumo} */ (estado.resumo);
+  const i = r.vendas.topItens.find((x) => x.id === id);
+  if (!i) return null;
+
+  const fechar = () => { estado.ui.detalheId = null; desenhar(); };
+  const custoUn = estado.custos[i.id];
+  const c = contaDoItem(i);
+  const imposto = i.precoMedio != null ? i.precoMedio * (estado.impostoPct / 100) : null;
+
+  const anuncio = mapaAnunciosAds().get(i.id);
+  const contaAds = anuncio ? contaDoAnuncio(anuncio, { custoUn, impostoPct: estado.impostoPct, margemMinimaPct: 10 }) : null;
+  const temAds = !!(contaAds && anuncio.metricas.investimento > 0);
+  const adsUn = temAds ? (anuncio.metricas.unidadesAds > 0 ? anuncio.metricas.investimento / contaAds.unidadesTotais : 0) : 0;
+  const lucroFinal = temAds ? contaAds.lucroPosAds : (c ? c.lucro : null);
+  const lucroPositivo = lucroFinal != null && lucroFinal >= 0;
+
+  const cartao = h('div', { className: 'modal-card', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'mlp-detalhe-titulo' } },
+    h('div', { className: 'modal-header' },
+      h('h3', { attrs: { id: 'mlp-detalhe-titulo' } }, i.titulo),
+      h('button', { className: 'modal-close-btn', attrs: { type: 'button', 'aria-label': 'Fechar' }, on: { click: fechar } }, '×')),
+    h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' } },
+      `Preço e taxas são médias reais das vendas dos últimos ${r.periodo.dias} dias.`),
+    h('div', {},
+      i.precoMedio != null && linhaDetalhe('Preço médio de venda', reais(i.precoMedio)),
+      linhaDetalhe('(−) Comissão', reais(i.comissaoUn)),
+      linhaDetalhe('(−) Frete', i.freteUn != null ? reais(i.freteUn) : 'não lido'),
+      imposto != null && linhaDetalhe('(−) Imposto sobre a venda (' + num(estado.impostoPct) + '%)', reais(imposto)),
+      linhaDetalhe('(−) Custo do produto', custoUn != null ? reais(custoUn) : '—'),
+      c && linhaDetalhe(temAds ? '= Líquido antes de Ads' : 'Líquido', dinheiro(c.margemUn),
+        { forte: !temAds, total: !temAds, sufixo: margemPct(c.margemPct), cor: temAds ? undefined : (c.margemUn >= 0 ? 'var(--success)' : 'var(--danger)') }),
+      temAds && linhaDetalhe('(−) Gasto com Ads (por unidade)', dinheiro(adsUn)),
+      temAds && linhaDetalhe('Líquido final (com Ads)', dinheiro((lucroFinal || 0) / Math.max(1, contaAds.unidadesTotais)),
+        { forte: true, total: true, sufixo: margemPct(contaAds.margemPosAdsPct), cor: lucroPositivo ? 'var(--success)' : 'var(--danger)' })),
+    temAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
+      `Nesse anúncio, Ads investiu ${reais(anuncio.metricas.investimento)} e gerou ${reais(anuncio.metricas.receitaAds)} em vendas atribuídas — ACOS de ${acos(anuncio.metricas.investimento, anuncio.metricas.receitaAds)}, no período próprio do painel de Patrocinados.`),
+    i.link && h('p', { style: { marginTop: '0.75rem' } },
+      h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, 'Ver anúncio no Mercado Livre')),
+    h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
+      'Imposto e custo usam os valores desta tela — mude em "Cadastrar custo por produto" abaixo para atualizar aqui também.'));
+
+  const fundo = h('div', { className: 'modal-overlay', attrs: { id: 'mlp-detalhe' } }, cartao);
+  fundo.addEventListener('click', (e) => { if (e.target === fundo) fechar(); });
+  return fundo;
+}
+
 /** @param {ItemVendido} i */
-function campoCusto(i) {
-  const atual = estado.custos[i.id];
-  return Input({
+function celulaCustoMl(i) {
+  const custoUn = estado.custos[i.id];
+  const campoCusto = Input({
     type: 'text',
-    placeholder: 'Custo',
-    value: atual != null ? num(atual, 2) : '',
+    placeholder: 'Digite o custo',
+    value: custoUn != null ? num(custoUn, 2) : '',
     className: 'mlp-custo',
     attrs: { inputmode: 'decimal', 'aria-label': 'Custo unitário, em reais, de ' + i.titulo },
     on: {
       change: (e) => salvarCusto(i.id, /** @type {HTMLInputElement} */ (e.target).value),
-      keydown: (e) => { if (e.key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
+      keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
     },
   });
+
+  const c = contaDoItem(i);
+  if (!c) return h('div', {}, campoCusto, h('span', { style: { color: 'var(--text-muted)', fontSize: '0.8rem' } }, i.comissaoUn == null ? 'Sem comissão calculada' : 'Digite o custo para ver a margem'));
+
+  const lucro = c.margemUn >= 0;
+  return h('div', {}, campoCusto,
+    h('button', {
+      className: 'amp-taxa-link',
+      attrs: { type: 'button', 'aria-label': 'Ver detalhamento completo do líquido de ' + i.titulo },
+      on: { click: () => { estado.ui.detalheId = i.id; desenhar(); } },
+      style: { color: lucro ? 'var(--success)' : 'var(--danger)', fontSize: '0.85rem', fontWeight: '600' },
+    }, `${lucro ? 'Lucro' : 'Prejuízo'} líquido: ${reais(Math.abs(c.margemUn))}`));
 }
 
-/** Estoque e quanto tempo ele dura no ritmo de venda. @param {ItemVendido} i */
-function celulaEstoque(i) {
-  if (i.estoque == null) return '—';
-  const d = i.diasDeEstoque;
-  return h('div', {},
-    plural(i.estoque, 'unidade', 'unidades'),
-    d == null
-      ? h('span', { className: 'mlp-celula-nota' }, 'sem venda no período')
-      : h('span', { className: 'mlp-celula-nota' + (d <= DIAS_CRITICO ? ' mlp-ruim' : '') }, 'dura ' + diasTexto(d)));
+/** @param {ItemVendido} i */
+function celulaComissaoMl(i) {
+  if (i.comissaoUn == null) return '—';
+  return h('button', {
+    className: 'amp-taxa-link',
+    attrs: { type: 'button', 'aria-label': 'Ver detalhamento completo do líquido de ' + i.titulo },
+    on: { click: () => { estado.ui.detalheId = i.id; desenhar(); } },
+  }, reais(i.comissaoUn + (i.freteUn || 0)));
 }
 
 /** @param {Resumo} r */
-function maisVendidos(r) {
-  const itens = r.vendas.topItens;
-  if (!itens.length) return null;
-
-  const tabela = DataTable({
-    columns: [
-      { key: 'titulo', label: 'Anúncio', primary: true, render: (/** @type {ItemVendido} */ i) => h('div', {},
-        i.link ? h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, i.titulo) : h('span', {}, i.titulo),
-        h('div', { className: 'mlp-selos-linha' },
-          h('span', { className: 'mlp-detalhe' }, i.id),
-          i.full ? Badge({ tone: 'accent', children: 'Full' }) : null,
-          i.freteGratis ? Badge({ tone: 'neutral', children: 'Frete grátis' }) : null)) },
-      { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemVendido} */ i) => num(i.unidades) },
-      { key: 'visitas', label: 'Visitas', align: 'right', render: (/** @type {ItemVendido} */ i) => h('div', {},
-        i.visitas == null ? '—' : num(i.visitas),
-        h('span', { className: 'mlp-celula-nota' }, i.conversao == null ? 'sem conversão' : pct(i.conversao) + ' compram')) },
-      { key: 'receita', label: 'Faturamento', align: 'right', render: (/** @type {ItemVendido} */ i) => h('div', {},
-        reais(i.receita),
-        h('span', { className: 'mlp-celula-nota' }, r.vendas.receita > 0 ? num((i.receita / r.vendas.receita) * 100) + '% do total' : '')) },
-      { key: 'custo', label: 'Custo un. (R$)', align: 'right', render: campoCusto },
-      { key: 'lucro', label: 'Lucro', align: 'right', render: (/** @type {ItemVendido} */ i) => {
-        const c = contaDoItem(i);
-        if (!c) return h('span', { className: 'mlp-celula-nota' }, estado.custos[i.id] == null ? 'digite o custo' : 'sem comissão');
-        return h('div', { className: tomDoValor(c.lucro).trim() },
-          dinheiro(c.lucro),
-          h('span', { className: 'mlp-celula-nota', attrs: { title: 'Por unidade: preço ' + reais(i.precoMedio) + ' − comissão ' + reais(i.comissaoUn)
-            + ' − frete ' + (i.freteUn == null ? 'não lido' : reais(i.freteUn)) + ' − imposto − custo.' } },
-          pct(c.margemPct, 1) + ' de margem'));
-      } },
-      { key: 'estoque', label: 'Estoque', align: 'right', render: celulaEstoque },
-    ],
-    rows: itens,
-  });
-
-  // Conversão baixa com visita alta é o achado mais valioso desta tabela: o
-  // anúncio tem público e perde a venda no preço, na foto ou na ficha.
-  const media = r.conversao;
-  const oportunidade = itens.find((i) => i.conversao != null && media != null && i.visitas != null
-    && i.visitas > 200 && i.conversao < media * 0.6);
-
+function blocoMargemMl(r) {
   const imposto = Input({
     label: 'Imposto sobre a venda (%)',
     type: 'text',
@@ -653,30 +473,93 @@ function maisVendidos(r) {
     on: { change: (e) => salvarImposto(/** @type {HTMLInputElement} */ (e.target).value) },
   });
 
+  const corpo = !r.vendas.topItens.length
+    ? EmptyState({ icon: 'calculate', title: 'Nenhuma venda no período', children: 'Sem vendas não há preço nem comissão real para calcular.' })
+    : h('div', {},
+        imposto,
+        DataTable({
+          columns: [
+            { key: 'titulo', label: 'Anúncio', primary: true, render: (/** @type {ItemVendido} */ i) => h('div', {},
+              i.link ? h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, i.titulo) : h('span', {}, i.titulo),
+              h('span', { className: 'mlp-celula-nota' }, i.id)) },
+            { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemVendido} */ i) => reais(i.precoMedio) },
+            { key: 'comissao', label: 'Comissão + frete (média)', align: 'right', render: celulaComissaoMl },
+            { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemVendido} */ i) => String(i.unidades) },
+            { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMl },
+          ],
+          rows: r.vendas.topItens,
+        }),
+        h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
+          `Só os ${r.vendas.topItens.length} anúncios que mais venderam no período — não é o catálogo inteiro.`));
+
+  // Recolhido por padrão, mesma ideia do painel da Amazon.
   return Card({
-    eyebrow: 'Onde está o seu faturamento',
-    title: 'Anúncios que mais venderam',
-    action: Button({ variant: 'ghost', size: 'sm', iconLeft: 'download', children: 'Exportar CSV', on: { click: () => exportarAnuncios(r) } }),
-    children: [
-      estado.erroCustos === 'sem_tabela'
-        ? Alert({ tone: 'warning', title: 'Os custos ainda não podem ser guardados',
-          children: 'Esta parte está sendo preparada. As vendas e as visitas já funcionam; o lucro aparece quando os custos puderem ser salvos.' })
-        : null,
-      h('div', { className: 'mlp-imposto-linha' }, imposto,
-        h('p', { className: 'mlp-nota' }, 'Lucro por unidade = preço − comissão − frete − imposto − custo do produto. '
-          + 'Comissão e frete vêm das suas vendas reais do período. É o lucro antes do gasto com anúncio.')),
-      tabela,
-      r.vendas.anunciosPara80
-        ? h('p', { className: 'mlp-nota' }, plural(r.vendas.anunciosPara80, 'anúncio faz', 'anúncios fazem') + ' 80% do seu faturamento, de '
-          + plural(r.vendas.anunciosQueVenderam, 'que vendeu', 'que venderam') + ' no período.'
-          + (r.vendas.anunciosPara80 <= 2 ? ' Concentração alta: um problema num deles derruba o mês.' : ''))
-        : null,
-      oportunidade
-        ? Alert({ tone: 'warning', title: 'Muita visita, pouca venda',
-          children: '"' + oportunidade.titulo + '" teve ' + num(oportunidade.visitas || 0) + ' visitas e converteu '
-            + pct(oportunidade.conversao) + ', abaixo da sua média de ' + pct(media) + '. Preço, foto, ficha e avaliações são o que costuma travar.' })
-        : null,
-    ],
+    compact: true,
+    eyebrow: 'Mercado Livre · pedidos pagos',
+    children: h('details', {
+      className: 'mlp-detalhe',
+      attrs: { open: estado.ui.custoAberto },
+      on: { toggle: (e) => { estado.ui.custoAberto = /** @type {HTMLDetailsElement} */ (e.target).open; } },
+    },
+      h('summary', {}, 'Cadastrar custo por produto'),
+      h('div', { style: { marginTop: '1rem' } }, corpo)),
+  });
+}
+
+function blocoAnunciosMl() {
+  const painel = lerPainelAds();
+  if (!painel && estado.ads.carregando) {
+    return Card({ children: h('p', { style: { color: 'var(--text-muted)' } }, 'Verificando os seus anúncios patrocinados…') });
+  }
+  if (!painel) {
+    return Card({ children: Button({ variant: 'outline', size: 'sm', children: 'Carregar gasto com Ads', on: { click: buscarPainelAdsSeNecessario } }) });
+  }
+  if (!painel.ok) {
+    return Card({
+      eyebrow: 'Mercado Ads',
+      children: ADS_SEM_CAMPANHA.includes(painel.motivo)
+        ? EmptyState({ icon: 'campaign', title: 'Publicidade não habilitada', children: painel.mensagem || 'Esta conta ainda não tem campanhas de Product Ads.' })
+        : Alert({ tone: 'danger', title: 'Não foi possível carregar os anúncios patrocinados', children: painel.mensagem || '' }),
+    });
+  }
+
+  const anuncios = painel.anuncios || [];
+  if (!anuncios.length) {
+    return Card({
+      eyebrow: 'Mercado Ads',
+      children: EmptyState({ icon: 'campaign', title: 'Nenhum anúncio patrocinado ativo', children: 'Quando você tiver campanhas de Product Ads, o gasto aparece aqui.' }),
+    });
+  }
+
+  const totalGasto = anuncios.reduce((/** @type {number} */ s, /** @type {any} */ a) => s + a.metricas.investimento, 0);
+  const totalVendas = anuncios.reduce((/** @type {number} */ s, /** @type {any} */ a) => s + a.metricas.receitaAds, 0);
+  const periodo = painel.periodo;
+
+  return Card({
+    compact: true,
+    eyebrow: 'Mercado Ads' + (periodo ? ` · ${periodo.dias} dias (${diaCurto(periodo.de)} a ${diaCurto(periodo.ate)})` : ''),
+    children: h('div', {},
+      h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } },
+        `Gasto com Ads: ${reais(totalGasto)} · vendas atribuídas: ${reais(totalVendas)} · ACOS geral: ${acos(totalGasto, totalVendas)}. Já descontado por anúncio no líquido acima.`),
+      h('details', {
+        className: 'mlp-detalhe',
+        attrs: { open: estado.ui.anunciosAberto },
+        on: { toggle: (e) => { estado.ui.anunciosAberto = /** @type {HTMLDetailsElement} */ (e.target).open; } },
+      },
+        h('summary', {}, 'Ver gasto por anúncio, ou ir ao Painel de Patrocinados'),
+        h('div', { style: { marginTop: '1rem' } },
+          DataTable({
+            columns: [
+              { key: 'titulo', label: 'Anúncio', primary: true, render: (/** @type {any} */ a) => h('div', {}, h('strong', {}, a.titulo), h('span', { className: 'mlp-celula-nota' }, a.itemId)) },
+              { key: 'cliques', label: 'Cliques', align: 'right', render: (/** @type {any} */ a) => num(a.metricas.cliques) },
+              { key: 'gasto', label: 'Gasto com ads', align: 'right', render: (/** @type {any} */ a) => reais(a.metricas.investimento) },
+              { key: 'vendas', label: 'Vendas atribuídas', align: 'right', render: (/** @type {any} */ a) => reais(a.metricas.receitaAds) },
+              { key: 'acos', label: 'ACOS', align: 'right', render: (/** @type {any} */ a) => acos(a.metricas.investimento, a.metricas.receitaAds) },
+            ],
+            // Pior resultado primeiro (vendas atribuídas − gasto no topo).
+            rows: [...anuncios].sort((a, b) => (a.metricas.receitaAds - a.metricas.investimento) - (b.metricas.receitaAds - b.metricas.investimento)),
+          }),
+          h('p', { style: { marginTop: '1rem' } }, Button({ variant: 'outline', size: 'sm', children: 'Abrir Painel de Patrocinados completo', on: { click: () => irPara('view-ads') } }))))),
   });
 }
 
@@ -686,207 +569,10 @@ function irPara(view) {
   if (botao instanceof HTMLElement) botao.click();
 }
 
-/** @param {Resumo} r @param {Pendencias | null} p */
-function precisaDeVoce(r, p) {
-  const linhas = [];
-  /** @param {number} quantos @param {string} texto @param {string} acao @param {() => void} ir @param {'danger' | 'warning' | 'accent'} tom */
-  const tarefa = (quantos, texto, acao, ir, tom) => {
-    if (!quantos) return;
-    linhas.push(h('li', {},
-      Badge({ tone: tom, dot: true, children: num(quantos) }),
-      h('div', {}, h('div', { className: 'mlp-tarefa' }, texto), h('p', { className: 'mlp-texto' }, acao)),
-      Button({ variant: 'ghost', size: 'sm', children: 'Abrir', on: { click: ir } })));
-  };
-
-  if (r.perguntasSemResposta) {
-    linhas.push(h('li', {},
-      Badge({ tone: 'danger', dot: true, children: num(r.perguntasSemResposta) }),
-      h('div', {},
-        h('div', { className: 'mlp-tarefa' }, palavra(r.perguntasSemResposta, 'pergunta sem resposta', 'perguntas sem resposta')),
-        h('p', { className: 'mlp-texto' }, 'Responder rápido é o que mais mexe na conversão. As perguntas ficam no Mercado Livre.')),
-      Button({ variant: 'ghost', size: 'sm', as: 'a', href: 'https://www.mercadolivre.com.br/vendas/perguntas', children: 'Abrir no ML' })));
-  }
-
-  // Ruptura: quem vende mais perde mais quando o estoque acaba. O prazo sai do
-  // ritmo de venda do período, não de um número fixo de unidades.
-  const risco = r.estoqueEmRisco || [];
-  if (risco.length) {
-    const critico = risco.some((i) => i.diasRestantes <= DIAS_CRITICO);
-    linhas.push(h('li', {},
-      Badge({ tone: critico ? 'danger' : 'warning', dot: true, children: num(risco.length) }),
-      h('div', {},
-        h('div', { className: 'mlp-tarefa' }, palavra(risco.length, 'anúncio pode ficar sem estoque em até 7 dias', 'anúncios podem ficar sem estoque em até 7 dias')),
-        h('p', { className: 'mlp-texto' }, 'No ritmo de vendas dos últimos ' + r.periodo.dias + ' dias. Reponha antes de acabar: anúncio sem estoque perde posição.'),
-        h('ul', { className: 'mlp-lista' }, risco.slice(0, 5).map((i) => h('li', {},
-          i.link ? h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, i.titulo) : h('span', {}, i.titulo),
-          h('strong', { className: i.diasRestantes <= DIAS_CRITICO ? 'mlp-ruim' : '' },
-            plural(i.estoque, 'unidade', 'unidades') + ' · acaba em ' + diasTexto(i.diasRestantes)))))),
-      null));
-  }
-
-  // Prejuízo é dinheiro saindo agora, não só "mudou algo" — por isso entra
-  // antes dos avisos genéricos dos monitores, com o tom mais grave (danger).
-  const catPrejuizo = catalogoEmPrejuizo(p);
-  if (catPrejuizo) {
-    tarefa(catPrejuizo.quantos, palavra(catPrejuizo.quantos, 'anúncio no catálogo em prejuízo', 'anúncios no catálogo em prejuízo'),
-      'Está ganhando a disputa de catálogo, mas vendendo no negativo depois de comissão, frete, imposto, custo e anúncio.',
-      irParaCatalogoPrejuizo, 'danger');
-  }
-  const adsPrejuizo = patrocinadosEmPrejuizo();
-  if (adsPrejuizo) {
-    tarefa(adsPrejuizo.quantos, palavra(adsPrejuizo.quantos, 'anúncio patrocinado em prejuízo', 'anúncios patrocinados em prejuízo'),
-      'A venda já sai no negativo, ou o gasto com o anúncio consome todo o lucro do produto no período.',
-      () => irPara('view-ads'), 'danger');
-  }
-
-  if (p) {
-    tarefa(p.catalogo, palavra(p.catalogo, 'novidade no catálogo', 'novidades no catálogo'),
-      'Mudou quem está ganhando a disputa de catálogo dos seus anúncios.', () => irPara('view-catalog'), 'warning');
-    tarefa(p.promocoes, palavra(p.promocoes, 'novidade em promoções', 'novidades em promoções'),
-      'Promoção acabando ou convite novo do Mercado Livre.', () => irPara('view-promotions'), 'warning');
-    tarefa(p.patrocinados, palavra(p.patrocinados, 'aviso em patrocinados', 'avisos em patrocinados'),
-      'Anúncio saiu de campanha ou parou de rodar.', () => irPara('view-ads'), 'accent');
-    tarefa(p.avaliacoes, palavra(p.avaliacoes, 'avaliação nova', 'avaliações novas'),
-      'Avaliações recentes nos seus anúncios.', () => irPara('view-reviews'), 'accent');
-  }
-
-  if (!linhas.length) {
-    return Card({ eyebrow: 'Precisa de você hoje', title: 'Nada pendente',
-      children: EmptyState({ icon: 'task_alt', title: 'Tudo em dia', children: 'Sem perguntas sem resposta, estoque em risco, anúncio em prejuízo ou novidades nos monitores.' }) });
-  }
-  return Card({ eyebrow: 'Precisa de você hoje', title: 'Por ordem de urgência',
-    children: h('ul', { className: 'mlp-tarefas' }, linhas) });
-}
-
-/** Anúncios ativos que não venderam nada no período. @param {Resumo} r */
-function parados(r) {
-  if (!r.anuncios.semVenda) return null;
-  return Card({
-    eyebrow: 'Estoque parado',
-    title: plural(r.anuncios.semVenda, 'anúncio ativo sem vender', 'anúncios ativos sem vender'),
-    children: [
-      h('p', { className: 'mlp-texto' }, 'Nenhuma venda nos últimos ' + r.periodo.dias + ' dias. Vale rever preço, foto e título — '
-        + 'ou recolher o estoque, se ele estiver no Full pagando armazenagem.'),
-      h('ul', { className: 'mlp-lista mlp-lista--larga' }, r.anuncios.semVendaExemplos.map((i) => h('li', {},
-        i.link ? h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, i.titulo) : h('span', {}, i.titulo),
-        h('strong', {}, reais(i.preco) + ' · ' + plural(i.estoque, 'unidade', 'unidades'))))),
-    ],
-  });
-}
-
-/**
- * Por que um bloco não apareceu. Cada um depende de um dado que pode não vir
- * (conta nova, período sem venda, consulta que o ML recusou) — e sumir calado
- * faz parecer que o recurso não existe.
- * @param {Resumo} r @param {Pendencias | null} p
- */
-function oQueFaltou(r, p) {
-  const v = r.vendas;
-  const faltas = [];
-  const semVendas = v.pedidos === 0;
-
-  if (!r.comparacao || r.comparacao.receita == null) {
-    faltas.push(['Comparação com o período anterior', semVendas
-      ? 'sem pedidos no período atual.'
-      : 'não houve faturamento nos ' + r.periodo.dias + ' dias anteriores, então não há com o que comparar.']);
-  }
-  if (!r.projecao) {
-    faltas.push(['Projeção do mês', 'o período carregado não cobre o mês inteiro (escolha 30 dias ou mais), ou o mês começou há menos de três dias.']);
-  }
-  if (!v.porDiaSemana || !v.porDiaSemana.some((n) => n > 0)) {
-    faltas.push(['Quando a sua loja vende', 'nenhum pedido pago no período.']);
-  }
-  if (v.topItens.length && v.topItens.every((i) => i.visitas == null)) {
-    faltas.push(['Visitas e conversão por anúncio', 'o Mercado Livre não devolveu as visitas destes anúncios agora.']);
-  }
-  if (v.topItens.length && v.topItens.every((i) => i.comissaoUn == null)) {
-    faltas.push(['Lucro por anúncio', 'o Mercado Livre não devolveu a comissão cobrada nestes pedidos.']);
-  }
-  if (!v.anunciosPara80) {
-    faltas.push(['Curva ABC (80% do faturamento)', semVendas ? 'sem vendas no período.' : 'ainda sem faturamento para distribuir.']);
-  }
-  if (!r.anuncios.semVenda) {
-    faltas.push(['Estoque parado', 'todos os seus anúncios ativos venderam no período — ou o ML não devolveu a lista de ativos.']);
-  }
-  if (!v.clientes || !v.clientes.total) {
-    faltas.push(['Clientes que voltaram a comprar', 'sem compradores no período.']);
-  }
-  if (v.cancelados == null) {
-    faltas.push(['Pedidos cancelados', 'o Mercado Livre não devolveu os cancelados agora.']);
-  }
-  if (catalogoEmPrejuizo(p) == null) {
-    faltas.push(['Catálogo em prejuízo', estado.catalogoMargemCarregando
-      ? 'calculando agora (pode levar até um minuto) — a lista atualiza sozinha quando terminar.'
-      : p && p.catalogoItens && p.catalogoItens.some((i) => i.status === 'winning')
-        ? 'não foi possível calcular agora. Atualize o Painel para tentar de novo.'
-        : 'nenhum anúncio ganhando a disputa de catálogo agora, ou o monitor de catálogo não respondeu.']);
-  }
-  if (patrocinadosEmPrejuizo() == null) {
-    faltas.push(['Patrocinados em prejuízo', estado.adsPainelCarregando
-      ? 'calculando agora (pode levar até um minuto) — a lista atualiza sozinha quando terminar.'
-      : 'não foi possível calcular agora (sem anúncio em Product Ads, ou o Mercado Livre não respondeu). Atualize o Painel para tentar de novo.']);
-  }
-
-  if (!faltas.length) return null;
-  return h('details', { className: 'mlp-faltas' },
-    h('summary', {}, plural(faltas.length, 'bloco não apareceu', 'blocos não apareceram') + ' nesta carga — ver por quê'),
-    h('ul', { className: 'mlp-lista mlp-lista--larga' }, faltas.map(([nome, motivo]) => h('li', {},
-      h('span', {}, nome), h('strong', {}, motivo)))));
-}
-
-/** @param {Resumo} r */
-function conta(r) {
-  const c = r.conta;
-  if (!c) return null;
-  const nivel = c.reputacao ? REPUTACAO[c.reputacao] : null;
-  const lider = c.mercadoLider ? MERCADO_LIDER[c.mercadoLider] : null;
-  const v = r.vendas;
-
-  // Sem pintar de vermelho por limite: cada uma dessas taxas tem um teto
-  // diferente no Mercado Livre, e um número só serviria para dar alarme falso.
-  /** @param {string} rotulo @param {string} valor @param {string} dica */
-  const linha = (rotulo, valor, dica) => h('div', { className: 'mlp-taxa', attrs: { title: dica } },
-    h('span', {}, rotulo), h('strong', {}, valor));
-
-  const clientes = v.clientes || { total: 0, recorrentes: 0 };
-  const taxaCancelamento = v.cancelados != null && v.pedidos + v.cancelados > 0
-    ? v.cancelados / (v.pedidos + v.cancelados)
-    : null;
-
-  return Card({
-    eyebrow: 'Sua conta no Mercado Livre',
-    title: c.nickname || 'Conta conectada',
-    children: [
-      h('div', { className: 'mlp-selos' },
-        nivel ? Badge({ tone: nivel.tom, dot: true, children: 'Reputação ' + nivel.rotulo }) : Badge({ tone: 'neutral', children: 'Reputação não informada' }),
-        lider ? Badge({ tone: 'accent', children: lider }) : null,
-        r.anuncios.ativos != null ? Badge({ tone: 'neutral', children: plural(r.anuncios.ativos, 'anúncio ativo', 'anúncios ativos') }) : null,
-        r.anuncios.pausados ? Badge({ tone: 'warning', children: plural(r.anuncios.pausados, 'pausado', 'pausados') }) : null),
-      h('div', { className: 'mlp-taxas' },
-        linha('Reclamações', pct(c.reclamacoes), 'Reclamações abertas sobre as suas vendas, em % dos pedidos. É a taxa que mais pesa no termômetro.'),
-        linha('Envios com atraso', pct(c.atrasos), 'Pedidos despachados fora do prazo, em % dos envios.'),
-        linha('Cancelamentos por você', pct(c.cancelamentos), 'Vendas canceladas por sua iniciativa, em % dos pedidos.'),
-        linha('Pedidos cancelados no período', v.cancelados == null ? '—' : num(v.cancelados) + (taxaCancelamento ? ' · ' + pct(taxaCancelamento, 1) : ''),
-          'Pedidos do período que acabaram cancelados, por qualquer motivo.'),
-        linha('Compradores no período', num(clientes.total), 'Quantas pessoas diferentes compraram de você no período.'),
-        linha('Compraram mais de uma vez', num(clientes.recorrentes)
-          + (clientes.total > 0 ? ' · ' + pct(clientes.recorrentes / clientes.total, 1) : ''),
-        'Clientes com dois ou mais pedidos no período — a recompra da sua loja.')),
-      c.vendasConcluidas
-        ? h('p', { className: 'mlp-nota' }, num(c.vendasConcluidas) + ' vendas concluídas na conta, desde sempre.')
-        : null,
-    ],
-  });
-}
-
-// ── Tela ──────────────────────────────────────────────────────────────
-
 function tela() {
   const r = estado.resumo;
   const atualizado = estado.em ? new Date(estado.em).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : null;
 
-  // Resumo de formato antigo (cache de antes da atualização): busca de novo
-  // sozinha, senão os blocos novos ficariam faltando sem explicação.
   if (r && r.versao !== VERSAO && !estado.carregando) setTimeout(buscar, 0);
 
   const topo = h('div', { className: 'mlp-topo' },
@@ -894,9 +580,8 @@ function tela() {
       h('h2', { className: 'mlp-h' }, 'Painel do Mercado Livre'),
       h('p', { className: 'mlp-sub' }, r
         ? 'Últimos ' + r.periodo.dias + ' dias, de ' + diaCurto(r.periodo.de) + ' a ' + diaCurto(r.periodo.ate)
-          + ' · comparado com ' + diaCurto(r.anterior.de) + ' a ' + diaCurto(r.anterior.ate)
           + (atualizado ? ' · dados das ' + atualizado : '')
-        : 'Vendas, reputação e pendências da sua conta, em uma tela.')),
+        : 'Quanto sobra líquido por anúncio, depois de comissão, frete, imposto, custo e Ads.')),
     h('div', { className: 'mlp-acoes' },
       SegmentedControl({
         options: PERIODOS.map((d) => ({ value: String(d), label: d + ' dias' })),
@@ -913,8 +598,7 @@ function tela() {
         h('span', { className: 'mlp-girando', attrs: { 'aria-hidden': 'true' } }),
         h('div', {},
           h('div', { className: 'mlp-tarefa' }, estado.carregando ? 'Buscando os seus dados no Mercado Livre…' : 'Pronto para buscar os seus dados.'),
-          h('p', { className: 'mlp-texto' }, 'A primeira busca leva até um minuto: o painel lê os pedidos de dois períodos, '
-            + 'o seu perfil, as visitas, as perguntas, o estoque e o frete dos envios direto no Mercado Livre. Depois disso, fica guardado por '
+          h('p', { className: 'mlp-texto' }, 'A primeira busca leva até um minuto. Depois disso, fica guardado por '
             + CACHE_MINUTOS + ' minutos e abre na hora.'))),
       estado.carregando ? null : Button({ variant: 'outline', iconLeft: 'refresh', children: 'Buscar agora', on: { click: () => { buscar(); } } }),
     ] }));
@@ -927,14 +611,14 @@ function tela() {
       ? Alert({ tone: 'info', title: 'Muitos pedidos no período',
         children: 'A conta usou os pedidos mais recentes; os mais antigos podem ter ficado de fora. Escolha um período menor para ver tudo.' })
       : null,
-    numeros(r),
-    precisaDeVoce(r, estado.pendencias),
-    grafico(r),
-    quandoVende(r),
-    maisVendidos(r),
-    parados(r),
-    conta(r),
-    oQueFaltou(r, estado.pendencias));
+    estado.erroCustos === 'sem_tabela'
+      ? Alert({ tone: 'warning', title: 'Os custos ainda não podem ser guardados',
+        children: 'Esta parte está sendo preparada. As vendas já funcionam; o lucro aparece quando os custos puderem ser salvos.' })
+      : null,
+    blocoVisaoLiquidaMl(r),
+    blocoAnunciosMl(),
+    blocoMargemMl(r),
+    modalDetalheMl());
 }
 
 function desenhar() {
@@ -957,12 +641,10 @@ async function abrir() {
   const cache = lerCache(estado.dias);
   if (cache && !estado.resumo) {
     estado.resumo = cache.resumo;
-    estado.pendencias = cache.pendencias;
     estado.em = cache.em;
   }
   desenhar();
   carregarCustos();
-  buscarMargemCatalogo();
   buscarPainelAdsSeNecessario();
   if (!cache) await buscar();
 }

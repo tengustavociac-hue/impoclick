@@ -1,51 +1,58 @@
 // @ts-check
 /**
- * Painel da Shopee: resumo financeiro (pedidos/produtos/margem), avaliações
- * e análise por produto — equivalente ao Painel do Mercado Livre, mas
- * escopado ao que a API da Shopee realmente oferece (sem visitas por
- * anúncio, concorrentes de catálogo ou nota de qualidade, que não existem
- * do lado da Shopee).
+ * Painel da Shopee: visão líquida (vendas, pedidos, margem já descontando
+ * tarifa/imposto/custo/ads), gasto com anúncios por produto e cadastro de
+ * custo — mesmo recorte enxuto do painel da Amazon, por pedido do usuário
+ * (sem resumo de 30 dias, lista de produtos ou avaliações nesta tela).
  *
  * Conexão (OAuth) fica em Configurações → Integrações, não aqui — ver
  * api/_shopee-helper.js e a memória do projeto.
  */
-import { Card, Badge, Button, Alert, EmptyState, DataTable, h } from './design-system/components/index.js';
+import { Card, Button, Alert, EmptyState, DataTable, Input, h } from './design-system/components/index.js';
 
 /**
- * @typedef {{ id: string, status: string, criadoEm: string, total: number | null,
- *   moeda: string | null, itens: { itemId: string, nome: string | null, quantidade: number }[] }} PedidoShopee
- * @typedef {{ id: string, nome: string | null, sku: string | null, imagem: string | null,
- *   preco: number | null, estoque: number | null }} ProdutoShopee
- * @typedef {{ id: number, shopee_item_id: string, item_name: string | null, item_thumbnail: string | null,
- *   item_rating_average: number | null, rating: number | null, comment: string | null, reviewed_at: string | null, is_read: boolean }} AvaliacaoShopee
+ * @typedef {{ id: string, nome: string | null, sku: string | null, unidades: number, pedidos: number,
+ *   receita: number, precoMedioUn: number | null, taxaMediaUn: number | null, taxasTotal: number | null,
+ *   taxaParcial: boolean, taxasPorTipo: { tipo: string, valorUn: number }[],
+ *   adsGasto: number | null, adsGastoUn: number | null, adsRateado: boolean,
+ *   adsCliques: number | null, adsImpressoes: number | null, adsGmv: number | null, moeda: string | null,
+ *   link: string | null }} ItemMargemShopee
  */
 
 const estado = {
   /** @type {{ connected: boolean, motivo?: string, shopName?: string } | null} */
   status: null,
-  /** @type {any} */
-  resumo: null,
-  resumoCarregando: false,
-  /** @type {string | null} */
-  resumoErro: null,
-  /** @type {PedidoShopee[]} */
-  pedidos: [],
-  pedidosCarregando: false,
-  /** @type {Record<string, { carregando?: boolean, erro?: boolean, taxas?: number, moeda?: string | null }>} */
-  taxasPorPedido: {},
-  /** @type {ProdutoShopee[]} */
-  produtos: [],
-  produtosCarregando: false,
-  /** @type {number | null} */
-  produtosProximoOffset: null,
-  /** @type {string | null} */
-  analiseAberta: null,
-  /** @type {Record<string, any>} */
-  analisePorProduto: {},
-  /** @type {AvaliacaoShopee[]} */
-  reviews: [],
-  reviewsUnread: 0,
-  reviewsCarregando: false,
+  margem: {
+    carregando: false,
+    carregouUmaVez: false,
+    /** @type {string | null} */
+    erro: null,
+    /** @type {ItemMargemShopee[]} */
+    itens: [],
+    pedidosAnalisados: 0,
+    pedidosComErro: 0,
+    cortado: false,
+    /** @type {Record<string, any>} Somas acumuladas por produto, fatia a fatia. */
+    bruto: {},
+    /** @type {Record<string, any>} Gasto de anúncios por produto (vem só na 1ª fatia). */
+    adsPorItem: {},
+    /** @type {number | null} Início fixo do período, repetido em cada continuação. */
+    periodoDe: null,
+    /** @type {number | null} Onde a próxima fatia começa; null quando o período fechou. */
+    proximoAte: null,
+    /** @type {{ disponivel: boolean, motivo: string | null, campanhas: number, campanhasComGasto: number, comItemId: number, gastoLoja: number | null } | null} */
+    ads: null,
+    /** @type {string | null} Produto aberto no modal de detalhamento. */
+    detalheId: null,
+  },
+  /** @type {Record<string, number>} Custo cadastrado por produto — mesma tabela ml_item_costs do ML/Amazon, chave prefixada "shp:". */
+  custos: {},
+  custosCarregados: false,
+  impostoPct: 0,
+  // Estado aberto/fechado do <details> "Cadastrar custo por produto" — igual
+  // ao painel da Amazon, desenhar() reconstrói o DOM inteiro a cada chamada
+  // (ex.: a cada custo salvo), o que resetaria um <details open> nativo.
+  ui: { custoAberto: false },
 };
 
 /** @param {string} path @param {number} [timeoutMs] */
@@ -61,271 +68,651 @@ async function shopeeApiFetch(path, timeoutMs) {
 const num = (v) => (Number(v) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 /** @param {number | null | undefined} v @param {string | null | undefined} moeda */
 const dinheiro = (v, moeda) => (v == null ? '—' : (moeda === 'BRL' || !moeda ? 'R$ ' : moeda + ' ') + num(v));
-/** @param {string | null | undefined} iso */
-const dataCurta = (iso) => (iso ? new Date(iso).toLocaleDateString('pt-BR') : '—');
-/** @param {number | null | undefined} v */
-const pct = (v) => (v == null ? '—' : `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1).replace('.', ',')}%`);
-
-/** @type {Record<string, { rotulo: string, tom: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' }>} */
-const STATUS_SHOPEE = {
-  UNPAID: { rotulo: 'Aguardando pagamento', tom: 'neutral' },
-  READY_TO_SHIP: { rotulo: 'Pronto para enviar', tom: 'warning' },
-  PROCESSED: { rotulo: 'Em processamento', tom: 'warning' },
-  SHIPPED: { rotulo: 'Enviado', tom: 'accent' },
-  COMPLETED: { rotulo: 'Concluído', tom: 'success' },
-  CANCELLED: { rotulo: 'Cancelado', tom: 'danger' },
-  IN_CANCEL: { rotulo: 'Cancelamento em andamento', tom: 'warning' },
-  TO_RETURN: { rotulo: 'Em devolução', tom: 'danger' },
-};
-
-/** @param {PedidoShopee} pedido */
-function statusBadge(pedido) {
-  const info = STATUS_SHOPEE[pedido.status] || null;
-  if (info) return Badge({ tone: info.tom, dot: true, children: info.rotulo });
-  return Badge({ tone: /** @type {const} */ ('neutral'), dot: true, children: pedido.status || '—' });
-}
-
-/** @param {number} v */
-function estrelas(v) {
-  if (v == null) return '—';
-  return '★'.repeat(Math.round(v)) + '☆'.repeat(5 - Math.round(v));
-}
 
 // ── Dados ────────────────────────────────────────────────────────────
 
 async function buscarStatus() {
   const r = await shopeeApiFetch('/api/ml-status?provider=shopee', 10000);
-  estado.status = r || { connected: false, motivo: 'falha_rede' };
+  const status = r || { connected: false, motivo: 'falha_rede' };
+  estado.status = status;
   desenhar();
-  if (estado.status.connected) {
-    await Promise.all([buscarResumo(), buscarPedidos(), buscarProdutos(), buscarReviews()]);
+  if (status.connected) {
+    // buscarMargem() dispara sozinho (sem esperar clique em "Calcular
+    // margem") pra visão líquida já aparecer ao abrir a aba — mesmo
+    // comportamento do painel da Amazon. buscarCustos roda dentro dela.
+    await buscarMargem();
   }
 }
 
-async function buscarResumo() {
-  estado.resumoCarregando = true;
-  estado.resumoErro = null;
+// Prefixo pra reaproveitar a tabela ml_item_costs do Mercado Livre sem um
+// item_id da Shopee colidir com um MLB ou com um SKU da Amazon ("amz:") —
+// ver AGENTS.md: "Custo do produto e imposto são compartilhados entre telas".
+const CHAVE_CUSTO = (/** @type {string} */ itemId) => 'shp:' + itemId;
+
+/** @param {string} texto */
+function lerNumero(texto) {
+  const v = Number(String(texto).replace(/\./g, '').replace(',', '.'));
+  return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+async function buscarCustos() {
+  const db = /** @type {any} */ (window).db;
+  if (!db || typeof db.getAdsMargemDados !== 'function') return;
+  const r = await db.getAdsMargemDados();
+  if (r.erro) return;
+  estado.custos = r.dados.custos || {};
+  if (r.dados.impostoPct != null) estado.impostoPct = r.dados.impostoPct;
+  estado.custosCarregados = true;
+}
+
+/** @param {string} itemId @param {string} texto */
+async function salvarCusto(itemId, texto) {
+  const chave = CHAVE_CUSTO(itemId);
+  const valor = String(texto).trim() === '' ? null : lerNumero(texto);
+  if (valor == null && String(texto).trim() !== '') return;
+  if (valor == null) delete estado.custos[chave]; else estado.custos[chave] = valor;
   desenhar();
-  const r = await shopeeApiFetch('/api/ml-status?provider=shopee&action=resumo', 45000);
-  estado.resumoCarregando = false;
-  if (!r) {
-    estado.resumoErro = 'Não foi possível carregar o resumo agora. Tente de novo em instantes.';
-  } else {
-    estado.resumo = r;
+  const db = /** @type {any} */ (window).db;
+  if (db && typeof db.saveItemCost === 'function') await db.saveItemCost(chave, valor);
+}
+
+/** @param {number} pct */
+async function salvarImposto(pct) {
+  const db = /** @type {any} */ (window).db;
+  if (db && typeof db.saveAdsTax === 'function') await db.saveAdsTax(pct);
+}
+
+// Junta uma fatia nas somas já acumuladas. Tudo aqui é soma, nunca média:
+// as médias saem em derivarItensMargem(), no fim.
+/** @param {any[]} itens */
+function mesclarBrutoMargem(itens) {
+  for (const it of itens) {
+    const atual = estado.margem.bruto[it.id] || {
+      id: it.id, nome: null, sku: null, link: null, unidades: 0, unidadesComTaxa: 0,
+      receita: 0, taxas: 0, porTipo: {}, pedidos: 0, moeda: null,
+    };
+    atual.nome = atual.nome || it.nome;
+    atual.sku = atual.sku || it.sku;
+    atual.link = atual.link || it.link;
+    atual.unidades += it.unidades || 0;
+    atual.unidadesComTaxa += it.unidadesComTaxa || 0;
+    atual.receita += it.receita || 0;
+    atual.taxas += it.taxas || 0;
+    atual.pedidos += it.pedidos || 0;
+    atual.moeda = atual.moeda || it.moeda;
+    for (const [tipo, valor] of Object.entries(it.porTipo || {})) {
+      atual.porTipo[tipo] = (atual.porTipo[tipo] || 0) + Number(valor);
+    }
+    estado.margem.bruto[it.id] = atual;
   }
-  desenhar();
 }
 
-async function buscarPedidos() {
-  estado.pedidosCarregando = true;
-  desenhar();
-  const r = await shopeeApiFetch('/api/ml-status?provider=shopee&action=pedidos', 30000);
-  estado.pedidosCarregando = false;
-  estado.pedidos = (r && r.pedidos) || [];
-  desenhar();
+// Transforma as somas acumuladas no formato que a tela consome.
+/** @returns {ItemMargemShopee[]} */
+function derivarItensMargem() {
+  return Object.values(estado.margem.bruto).map((it) => {
+    const a = estado.margem.adsPorItem[it.id] || null;
+    const temTaxa = it.unidadesComTaxa > 0;
+    return {
+      id: it.id,
+      nome: it.nome,
+      sku: it.sku,
+      link: it.link,
+      unidades: it.unidades,
+      pedidos: it.pedidos,
+      receita: Math.round(it.receita * 100) / 100,
+      precoMedioUn: it.unidades > 0 ? it.receita / it.unidades : null,
+      // Média sobre as unidades cuja tarifa foi de fato lida.
+      taxaMediaUn: temTaxa ? it.taxas / it.unidadesComTaxa : null,
+      taxasTotal: temTaxa ? Math.round(it.taxas * 100) / 100 : null,
+      taxasPorTipo: temTaxa
+        ? Object.entries(it.porTipo)
+          .map(([tipo, valor]) => ({ tipo, valorUn: Number(valor) / it.unidadesComTaxa }))
+          .sort((x, y) => y.valorUn - x.valorUn)
+        : [],
+      taxaParcial: temTaxa && it.unidadesComTaxa < it.unidades,
+      adsGasto: a ? Math.round(a.gasto * 100) / 100 : (estado.margem.ads && estado.margem.ads.disponivel ? 0 : null),
+      // Só rateia o gasto do período quando o período inteiro já foi lido:
+      // com a varredura pela metade, dividir por unidades parciais infla o
+      // custo por unidade.
+      adsGastoUn: a && it.unidades > 0 && !estado.margem.cortado ? a.gasto / it.unidades : null,
+      adsRateado: a ? !!a.rateado : false,
+      adsCliques: a ? Math.round(a.cliques) : null,
+      adsImpressoes: a ? Math.round(a.impressoes) : null,
+      adsGmv: a ? Math.round(a.gmv * 100) / 100 : null,
+      moeda: it.moeda,
+    };
+  }).sort((a, b) => b.receita - a.receita || (b.adsGasto || 0) - (a.adsGasto || 0));
 }
 
-/** @param {number} [offset] */
-async function buscarProdutos(offset) {
-  estado.produtosCarregando = true;
-  desenhar();
-  const r = await shopeeApiFetch(`/api/ml-status?provider=shopee&action=produtos${offset ? `&offset=${offset}` : ''}`, 20000);
-  estado.produtosCarregando = false;
-  if (r) {
-    estado.produtos = offset ? [...estado.produtos, ...(r.produtos || [])] : (r.produtos || []);
-    estado.produtosProximoOffset = r.proximoOffset != null ? r.proximoOffset : null;
+// Teto de fatias por rodada: evita que uma conta gigante fique buscando
+// para sempre sozinha. Ao bater o teto a tela oferece o botão de continuar.
+const SHP_MARGEM_MAX_FATIAS = 12;
+
+/** @param {boolean} [reiniciar] */
+async function buscarMargem(reiniciar) {
+  if (!estado.custosCarregados) await buscarCustos();
+  if (reiniciar || !estado.margem.carregouUmaVez) {
+    estado.margem.bruto = {};
+    estado.margem.adsPorItem = {};
+    estado.margem.periodoDe = null;
+    estado.margem.proximoAte = null;
+    estado.margem.pedidosAnalisados = 0;
+    estado.margem.pedidosComErro = 0;
   }
+  estado.margem.carregando = true;
+  estado.margem.erro = null;
   desenhar();
-}
 
-async function buscarReviews() {
-  estado.reviewsCarregando = true;
-  desenhar();
-  const r = await shopeeApiFetch('/api/ml-reviews?provider=shopee', 15000);
-  estado.reviewsCarregando = false;
-  estado.reviews = (r && r.reviews) || [];
-  estado.reviewsUnread = (r && r.unreadCount) || 0;
-  desenhar();
-}
+  // Segue sozinho até fechar o período: o vendedor pediu a conta dos 30
+  // dias, não de uma amostra — parar no meio e esperar um clique só
+  // transferiria pra ele um trabalho que a tela pode fazer.
+  for (let fatia = 0; fatia < SHP_MARGEM_MAX_FATIAS; fatia += 1) {
+    const qs = estado.margem.proximoAte
+      ? `&de=${estado.margem.periodoDe}&ate=${estado.margem.proximoAte}`
+      : '';
+    // Cada fatia é uma chamada de escrow por pedido (ver handleShopeeMargem),
+    // por isso o timeout alto.
+    const r = await shopeeApiFetch(`/api/ml-status?provider=shopee&action=margem${qs}`, 55000);
+    if (!r) {
+      estado.margem.carregando = false;
+      estado.margem.carregouUmaVez = true;
+      estado.margem.erro = Object.keys(estado.margem.bruto).length
+        ? 'A conta ficou pela metade: não consegui carregar o resto dos pedidos. Clique em "Continuar" para tentar de novo.'
+        : 'Não foi possível calcular a margem agora. Tente de novo em instantes.';
+      desenhar();
+      return;
+    }
 
-async function marcarTodasLidas() {
-  const api = /** @type {any} */ (window).mlApiFetch;
-  if (typeof api === 'function') {
-    await api('/api/ml-reviews?provider=shopee', 10000, { method: 'PATCH', body: JSON.stringify({ all: true }) });
-  }
-  await buscarReviews();
-}
+    mesclarBrutoMargem(r.itens || []);
+    if (r.ads) estado.margem.ads = r.ads;
+    if (r.adsPorItem) estado.margem.adsPorItem = r.adsPorItem;
+    if (r.periodo && r.periodo.de) estado.margem.periodoDe = r.periodo.de;
+    estado.margem.pedidosAnalisados += r.pedidosAnalisados || 0;
+    estado.margem.pedidosComErro += r.pedidosComErro || 0;
+    estado.margem.proximoAte = r.proximoAte || null;
+    estado.margem.cortado = !!r.cortado;
 
-/** @param {string} orderId */
-async function verTaxas(orderId) {
-  estado.taxasPorPedido[orderId] = { carregando: true };
-  desenhar();
-  const r = await shopeeApiFetch(`/api/ml-status?provider=shopee&action=financas&orderSn=${encodeURIComponent(orderId)}`, 15000);
-  estado.taxasPorPedido[orderId] = r ? { taxas: r.taxasCobradas, moeda: r.moeda } : { erro: true };
-  desenhar();
-}
-
-/** @param {string} itemId */
-async function abrirAnalise(itemId) {
-  estado.analiseAberta = estado.analiseAberta === itemId ? null : itemId;
-  desenhar();
-  if (estado.analiseAberta && !estado.analisePorProduto[itemId]) {
-    const r = await shopeeApiFetch(`/api/ml-market?provider=shopee&action=analise&itemId=${encodeURIComponent(itemId)}`, 15000);
-    estado.analisePorProduto[itemId] = r || { erro: true };
+    // Mostra o progresso a cada fatia, em vez de deixar a tela parada.
+    estado.margem.carregouUmaVez = true;
+    estado.margem.itens = derivarItensMargem();
     desenhar();
+
+    if (!estado.margem.proximoAte) break;
   }
+
+  estado.margem.carregando = false;
+  estado.margem.itens = derivarItensMargem();
+  desenhar();
 }
 
 // ── Tela ─────────────────────────────────────────────────────────────
 
-function blocoResumo() {
-  if (estado.resumoCarregando && !estado.resumo) {
-    return Card({ children: h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando o resumo do período…') });
-  }
-  if (estado.resumoErro && !estado.resumo) {
-    return Card({ children: Alert({ tone: 'danger', title: 'Erro ao carregar o resumo', children: estado.resumoErro }) });
-  }
-  if (!estado.resumo) return null;
+// ── Margem por produto ───────────────────────────────────────────────
+// O que sobra de cada unidade vendida: preço médio real menos a tarifa da
+// Shopee, o gasto com anúncio daquele produto, o imposto sobre a venda e o
+// custo do produto. Mesma conta das outras telas (ver AGENTS.md), com o
+// gasto de ads diluído pelas unidades vendidas no período — é assim que uma
+// despesa de campanha vira custo por unidade.
+/** @param {ItemMargemShopee} it */
+function contaMargemItem(it) {
+  const custoUn = estado.custos[CHAVE_CUSTO(it.id)];
+  const preco = it.precoMedioUn;
+  if (it.taxaMediaUn == null || custoUn == null || preco == null || preco <= 0) return null;
+  const imposto = preco * (estado.impostoPct / 100);
+  // Separa o antes e o depois de Ads: o modal mostra os dois, e quando a
+  // amostra de pedidos vem cortada o "antes" é o único número confiável —
+  // o gasto de anúncio é do período inteiro, mas as unidades não.
+  const lucroPreAdsUn = preco - it.taxaMediaUn - imposto - custoUn;
+  // adsGastoUn já vem do servidor dividido pelas unidades do MESMO período
+  // de 30 dias, então não precisa normalizar como na Amazon.
+  const adsUn = it.adsGastoUn || 0;
+  const lucroUn = lucroPreAdsUn - adsUn;
+  return {
+    lucroUn, lucroPct: lucroUn / preco, imposto, custoUn,
+    lucroPreAdsUn, lucroPreAdsPct: lucroPreAdsUn / preco,
+    adsUn, gastoAdsPeriodo: it.adsGasto || 0,
+  };
+}
 
-  const v = estado.resumo.vendas || {};
-  const c = estado.resumo.comparacao || {};
-  const linhaStat = (rotulo, valor, variacao) => h('div', { className: 'shp-stat' },
-    h('span', { className: 'shp-stat-label' }, rotulo),
-    h('strong', { className: 'shp-stat-valor' }, valor),
-    variacao !== undefined && h('span', { style: { color: variacao == null ? 'var(--text-muted)' : (variacao >= 0 ? 'var(--success)' : 'var(--danger)'), fontSize: '0.8rem' } }, pct(variacao)));
+// Agrega a margem de todos os produtos com custo cadastrado: é o que
+// alimenta o card de visão geral no topo.
+function resumoLiquidoMargem() {
+  const vendasTotais = estado.margem.itens.reduce((s, it) => s + it.unidades, 0);
+  const linhas = [];
+  for (const it of estado.margem.itens) {
+    const c = contaMargemItem(it);
+    if (!c) continue;
+    // Tarifa parcial ou período cortado: o lucro por unidade ainda não
+    // fecha, então usa o valor antes de Ads e marca com asterisco.
+    const amostraIncompleta = (estado.margem.cortado || it.taxaParcial) && c.adsUn > 0;
+    const lucroUn = amostraIncompleta ? c.lucroPreAdsUn : c.lucroUn;
+    const lucroPct = amostraIncompleta ? c.lucroPreAdsPct : c.lucroPct;
+    linhas.push({ id: it.id, nome: it.nome || it.id, link: it.link, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroUn, lucroPct, amostraIncompleta });
+  }
+  const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
+  const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
+  const gastoAdsTotal = estado.margem.itens.reduce((s, it) => s + (it.adsGasto || 0), 0);
+  // Conta só quem FICARIA na lista se tivesse custo: produto sem tarifa
+  // calculada (não vendeu no período, ou o extrato não foi lido) está de
+  // fora por outro motivo, e chamá-lo de "sem custo" manda o vendedor
+  // preencher um campo que não resolveria nada.
+  const semCustoCount = estado.margem.itens.filter((it) =>
+    it.taxaMediaUn != null && (it.precoMedioUn || 0) > 0 && estado.custos[CHAVE_CUSTO(it.id)] == null).length;
+  return {
+    vendasTotais, linhas, liquidoTotal, noPrejuizo, gastoAdsTotal, semCustoCount,
+    moeda: (linhas[0] && linhas[0].moeda) || null,
+  };
+}
+
+/** @param {string} rotulo @param {string} valor @param {string} [cor] @param {string} [nota] */
+function cartaoNumero(rotulo, valor, cor, nota) {
+  return Card({ compact: true, children: [
+    h('div', { className: 'shp-num-rotulo' }, rotulo),
+    h('div', { className: 'shp-num-valor', style: cor ? { color: cor } : undefined }, valor),
+    nota && h('p', { className: 'shp-num-nota' }, nota),
+  ] });
+}
+
+// Nome de cada tarifa do extrato da Shopee (order_income) em português. O
+// que não estiver aqui aparece com o nome cru do campo em vez de sumir: uma
+// tarifa nova da Shopee tem que ficar visível na conta, não silenciosa.
+/** @type {Record<string, string>} */
+const SHOPEE_TAXA_ROTULO = {
+  commission_fee: 'Comissão da Shopee',
+  service_fee: 'Taxa de serviço',
+  seller_transaction_fee: 'Taxa de transação',
+  credit_card_transaction_fee: 'Taxa de cartão',
+  seller_order_processing_fee: 'Taxa de processamento do pedido',
+  order_ams_commission_fee: 'Comissão de afiliado (AMS)',
+  ams_commission_fee: 'Comissão de afiliado (por item)',
+  pay_per_sale: 'Taxa por venda (pay per sale)',
+  ads_escrow_top_up_fee_or_technical_support_fee: 'Taxa técnica / recarga de anúncios',
+  campaign_fee: 'Taxa de campanha',
+  fbs_fee: 'Taxa do FBS',
+  sspl_fee: 'Taxa do programa SSPL',
+};
+
+/** Margem sobre o preço de venda, sem o "+" que o pct() do resumo usa:
+ * aqui é um percentual de margem, não uma variação contra o período anterior.
+ * @param {number | null | undefined} v */
+const margemPct = (v) => (v == null ? '—' : `${(v * 100).toFixed(1).replace('.', ',')}%`);
+
+/** @param {string} label @param {string} valor @param {{ forte?: boolean, total?: boolean, cor?: string, sufixo?: string }} [opts] */
+function linhaDetalhe(label, valor, opts = {}) {
+  return h('div', { className: 'shp-linha-modal' + (opts.total ? ' is-total' : '') },
+    h('span', { className: opts.forte ? 'shp-linha-forte' : undefined }, label),
+    h('span', { className: 'shp-linha-valor' + (opts.forte ? ' is-forte' : ''), style: opts.cor ? { color: opts.cor } : undefined },
+      valor,
+      opts.sufixo && h('span', { className: 'shp-linha-margem' }, opts.sufixo)));
+}
+
+// Card de topo: 4 números + lista ordenada (pior primeiro) com barra
+// divergente por produto — responde "estou perdendo dinheiro?" sem obrigar a
+// ler a tabela linha por linha. Mesmo desenho do painel da Amazon.
+function blocoVisaoLiquida() {
+  const m = estado.margem;
+  if (m.erro) {
+    return Card({ eyebrow: 'Shopee · visão geral', children: h('div', {},
+      Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
+      Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })) });
+  }
+  if (!m.carregouUmaVez || (m.carregando && !m.itens.length)) {
+    return Card({ eyebrow: 'Shopee · visão geral', children: h('p', { className: 'shp-sub' }, 'Somando tarifas e gasto com anúncios dos últimos 30 dias…') });
+  }
+  if (!m.itens.length) {
+    return Card({
+      eyebrow: 'Shopee · visão geral',
+      title: 'Quanto está sobrando líquido',
+      children: EmptyState({ icon: 'calculate', title: 'Nenhuma venda nos últimos 30 dias', children: 'Sem vendas recentes não há preço nem tarifa real pra calcular.' }),
+    });
+  }
+
+  const r = resumoLiquidoMargem();
+  if (!r.linhas.length) {
+    return Card({
+      eyebrow: 'Shopee · visão geral',
+      title: 'Quanto está sobrando líquido',
+      children: EmptyState({
+        icon: 'calculate',
+        title: 'Cadastre o custo dos produtos',
+        children: 'Abra "Cadastrar custo por produto" abaixo e preencha o custo de cada um pra ver aqui o líquido real, já descontando tarifa, imposto e anúncios.',
+      }),
+    });
+  }
+
+  const maxAbs = Math.max(...r.linhas.map((l) => Math.abs(l.lucroTotal)), 1);
+  const ordenado = [...r.linhas].sort((a, b) => a.lucroTotal - b.lucroTotal);
+  const temAmostraIncompleta = ordenado.some((l) => l.amostraIncompleta);
+
+  const lista = h('div', { className: 'shp-liquido-lista' }, ordenado.map((l) => {
+    const positivo = l.lucroTotal >= 0;
+    const largura = Math.max(2, Math.round((Math.abs(l.lucroTotal) / maxAbs) * 50));
+    const nomeTag = l.link
+      // Clicar no nome abre o anúncio de verdade na Shopee; o valor abre o
+      // detalhamento. Dois elementos clicáveis, não um só — <a> dentro de
+      // <button> seria HTML inválido.
+      ? h('a', { className: 'shp-liquido-nome', attrs: { href: l.link, target: '_blank', rel: 'noopener noreferrer', title: 'Abrir anúncio na Shopee' } },
+        l.nome, h('span', { className: 'shp-liquido-vendas' }, l.unidades + ' venda(s)'))
+      : h('span', { className: 'shp-liquido-nome' }, l.nome, h('span', { className: 'shp-liquido-vendas' }, l.unidades + ' venda(s)'));
+    return h('div', { className: 'shp-liquido-item' },
+      nomeTag,
+      h('button', {
+        className: 'shp-liquido-valor is-' + (positivo ? 'positivo' : 'negativo'),
+        attrs: { type: 'button', 'aria-label': `Ver detalhamento do líquido de ${l.nome}` },
+        on: { click: () => { estado.margem.detalheId = l.id; desenhar(); } },
+      },
+        (positivo ? '+ ' : '− ') + dinheiro(Math.abs(l.lucroTotal), l.moeda) + (l.amostraIncompleta ? ' *' : ''),
+        // Margem % por unidade ao lado do total: o total diz o tamanho do
+        // ganho (ou do rombo), a margem diz se o produto se paga. Um item
+        // pode somar muito por vender muito e ainda assim dar prejuízo
+        // unitário — são perguntas diferentes.
+        h('span', { className: 'shp-liquido-margem' }, margemPct(l.lucroPct) + ' por unidade')),
+      h('div', { className: 'shp-liquido-trilha' },
+        h('div', { className: 'shp-liquido-meio' }),
+        h('div', { className: 'shp-liquido-barra is-' + (positivo ? 'positivo' : 'negativo'), style: { width: largura + '%' } })));
+  }));
 
   return Card({
-    eyebrow: `Shopee · Resumo (últimos ${estado.resumo.periodo?.dias || 30} dias)`,
-    title: 'Faturamento, pedidos e margem',
-    children: h('div', {},
-      h('div', { className: 'shp-stats-row' },
-        linhaStat('Faturamento', dinheiro(v.receita, 'BRL'), c.receita),
-        linhaStat('Unidades vendidas', (v.unidades || 0).toLocaleString('pt-BR'), c.unidades),
-        linhaStat('Pedidos', (v.pedidos || 0).toLocaleString('pt-BR'), c.pedidos),
-        linhaStat('Ticket médio', dinheiro(v.ticket, 'BRL'))),
-      (v.topProdutos && v.topProdutos.length > 0) ? h('div', { style: { marginTop: '1.25rem' } },
-        h('h3', { style: { fontSize: '0.95rem', marginBottom: '0.5rem' } }, 'Produtos que mais venderam no período'),
-        DataTable({
-          columns: [
-            { key: 'nome', label: 'Produto', primary: true },
-            { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {any} */ p) => (p.unidades || 0).toLocaleString('pt-BR') },
-            { key: 'receita', label: 'Receita', align: 'right', render: (/** @type {any} */ p) => dinheiro(p.receita, 'BRL') },
-            { key: 'taxa', label: 'Taxa média / pedido', align: 'right', render: (/** @type {any} */ p) => dinheiro(p.taxaMediaPorPedido, 'BRL') },
-          ],
-          rows: v.topProdutos,
-        })) : EmptyState({ icon: 'storefront', title: 'Nenhuma venda no período', children: 'Quando houver pedidos pagos nesta loja, os produtos mais vendidos aparecem aqui.' })),
+    eyebrow: 'Shopee · visão geral',
+    title: 'Quanto está sobrando líquido (30 dias)',
+    children: [
+      h('div', { className: 'shp-numeros' },
+        cartaoNumero('Unidades (30d)', String(r.vendasTotais)),
+        cartaoNumero('Pedidos (30d)', String(m.pedidosAnalisados)),
+        cartaoNumero('Líquido total', (r.liquidoTotal >= 0 ? '+ ' : '− ') + dinheiro(Math.abs(r.liquidoTotal), r.moeda), r.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
+        cartaoNumero('No prejuízo', `${r.noPrejuizo} de ${r.linhas.length}`, r.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
+      lista,
+      h('p', { className: 'shp-nota' }, 'Clique em um produto pra ver o detalhamento completo (preço, tarifa, imposto, custo e anúncios).'),
+      r.semCustoCount > 0 && h('p', { className: 'shp-nota' },
+        `${r.semCustoCount} produto(s) sem custo cadastrado ficaram de fora dessa conta — preencha em "Cadastrar custo por produto" abaixo.`),
+      temAmostraIncompleta && h('p', { className: 'shp-nota is-alerta' },
+        m.carregando
+          ? '* o gasto com anúncios entra quando a varredura dos 30 dias terminar — ratear agora, sobre unidades parciais, inflaria o custo.'
+          : '* faltou carregar parte dos pedidos do período, então o gasto com anúncios ainda não entrou. Clique em "Continuar" abaixo para fechar a conta.'),
+    ],
   });
 }
 
-/** @param {PedidoShopee} pedido */
-function celulaTaxas(pedido) {
-  const info = estado.taxasPorPedido[pedido.id];
-  if (!info) return Button({ variant: 'ghost', size: 'sm', children: 'Ver taxas', on: { click: () => verTaxas(pedido.id) } });
-  if (info.carregando) return h('span', { style: { color: 'var(--text-muted)' } }, 'Calculando…');
-  if (info.erro) return h('span', { style: { color: 'var(--danger)' } }, 'Erro ao buscar taxas');
-  const taxas = info.taxas || 0;
-  const liquido = pedido.total != null ? pedido.total - taxas : null;
+function modalDetalheMargem() {
+  const id = estado.margem.detalheId;
+  if (!id) return null;
+  const it = estado.margem.itens.find((x) => x.id === id);
+  if (!it) return null;
+
+  const fechar = () => { estado.margem.detalheId = null; desenhar(); };
+  const linhasTaxa = (it.taxasPorTipo || []).map((t) =>
+    linhaDetalhe(SHOPEE_TAXA_ROTULO[t.tipo] || t.tipo, dinheiro(t.valorUn, it.moeda)));
+  const custoUn = estado.custos[CHAVE_CUSTO(it.id)];
+  const c = contaMargemItem(it);
+  const imposto = c ? c.imposto : (it.precoMedioUn != null ? it.precoMedioUn * (estado.impostoPct / 100) : null);
+
+  const temAds = !!c && c.gastoAdsPeriodo > 0;
+  const amostraIncompleta = (estado.margem.cortado || it.taxaParcial) && temAds;
+  const lucroFinal = c ? (amostraIncompleta ? c.lucroPreAdsUn : c.lucroUn) : null;
+  const lucroPositivo = lucroFinal != null && lucroFinal >= 0;
+
+  const cartao = h('div', { className: 'modal-card', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'shp-detalhe-titulo' } },
+    h('div', { className: 'modal-header' },
+      h('h3', { attrs: { id: 'shp-detalhe-titulo' } }, 'Líquido detalhado · ' + (it.nome || it.id)),
+      h('button', { className: 'modal-close-btn', attrs: { type: 'button', 'aria-label': 'Fechar' }, on: { click: fechar } }, '×')),
+    h('p', { className: 'shp-modal-intro' },
+      'Preço e tarifas são médias reais por unidade vendida nos últimos 30 dias, somadas do extrato de cada pedido (escrow).'),
+    linhasTaxa.length > 0 && h('div', { className: 'shp-modal-bloco' },
+      ...linhasTaxa,
+      linhaDetalhe('Total de tarifas Shopee', dinheiro(it.taxaMediaUn, it.moeda), { forte: true, total: true })),
+    h('div', {},
+      it.precoMedioUn != null && linhaDetalhe('Preço médio de venda', dinheiro(it.precoMedioUn, it.moeda)),
+      linhaDetalhe('(−) Tarifa Shopee', dinheiro(it.taxaMediaUn, it.moeda)),
+      imposto != null && linhaDetalhe('(−) Imposto sobre a venda (' + num(estado.impostoPct) + '%)', dinheiro(imposto, it.moeda)),
+      linhaDetalhe('(−) Custo do produto', custoUn != null ? dinheiro(custoUn, it.moeda) : '—'),
+      c && linhaDetalhe(temAds ? '= Líquido antes de anúncios' : 'Líquido', dinheiro(c.lucroPreAdsUn, it.moeda),
+        { forte: !temAds, total: !temAds, sufixo: margemPct(c.lucroPreAdsPct), cor: !temAds ? (lucroPositivo ? 'var(--success)' : 'var(--danger)') : undefined }),
+      temAds && linhaDetalhe('(−) Gasto com anúncios (rateado por unidade)', dinheiro(c.adsUn, it.moeda)),
+      temAds && linhaDetalhe(amostraIncompleta ? 'Líquido final (com anúncios) — provisório' : 'Líquido final (com anúncios)', dinheiro(c.lucroUn, it.moeda),
+        { forte: true, total: true, sufixo: margemPct(c.lucroPct), cor: lucroPositivo ? 'var(--success)' : 'var(--danger)' })),
+    it.taxaParcial && h('p', { className: 'shp-nota is-alerta' },
+      'A tarifa deste produto é a média de parte das vendas: alguns pedidos do período não tiveram o extrato lido a tempo. Recalcule para completar.'),
+    temAds && h('p', { className: 'shp-nota' },
+      `Nos últimos 30 dias esse produto consumiu ${dinheiro(c.gastoAdsPeriodo, it.moeda)} em anúncios`
+      + (it.adsGmv ? `, com ${dinheiro(it.adsGmv, it.moeda)} em vendas atribuídas` : '')
+      + (it.adsCliques ? ` e ${it.adsCliques.toLocaleString('pt-BR')} clique(s)` : '') + '.'),
+    it.adsRateado && h('p', { className: 'shp-nota' },
+      'O gasto veio de uma campanha automática com vários produtos. A Shopee não informa quanto saiu de cada um, então o valor foi dividido em partes iguais.'),
+    h('p', { className: 'shp-nota' },
+      'Imposto e custo usam os valores de "Cadastrar custo por produto" — mude lá para atualizar aqui também.'));
+
+  const fundo = h('div', { className: 'modal-overlay', attrs: { id: 'shp-detalhe-margem' } }, cartao);
+  fundo.addEventListener('click', (e) => { if (e.target === fundo) fechar(); });
+  return fundo;
+}
+
+/** @param {ItemMargemShopee} it */
+function celulaProduto(it) {
   return h('div', {},
-    h('span', { style: { color: 'var(--text-muted)' } }, `Taxas: ${dinheiro(taxas, info.moeda)}`),
-    liquido != null && h('div', {}, h('strong', {}, `Líquido: ${dinheiro(liquido, info.moeda)}`)));
+    h('strong', {}, it.nome || it.id),
+    h('div', { className: 'shp-sub' }, it.sku ? `SKU ${it.sku}` : `ID ${it.id}`));
 }
 
-function blocoPedidos() {
-  if (!estado.pedidos.length && !estado.pedidosCarregando) {
-    return Card({
-      eyebrow: 'Shopee', title: 'Pedidos (últimos 30 dias)',
-      children: EmptyState({ icon: 'receipt_long', title: 'Nenhum pedido nos últimos 30 dias', children: 'Quando houver vendas nesta loja, elas aparecem aqui.' }),
-    });
-  }
-  return Card({
-    eyebrow: 'Shopee', title: 'Pedidos (últimos 30 dias)',
-    children: DataTable({
-      columns: [
-        { key: 'id', label: 'Pedido', primary: true },
-        { key: 'criadoEm', label: 'Data', render: (/** @type {PedidoShopee} */ p) => dataCurta(p.criadoEm) },
-        { key: 'status', label: 'Status', render: statusBadge },
-        { key: 'total', label: 'Total', align: 'right', render: (/** @type {PedidoShopee} */ p) => dinheiro(p.total, p.moeda) },
-        { key: 'taxas', label: 'Taxas Shopee / líquido', render: celulaTaxas },
-      ],
-      rows: estado.pedidos,
-    }),
+/** @param {ItemMargemShopee} it */
+function celulaTaxa(it) {
+  if (it.taxaMediaUn == null) return h('span', { className: 'shp-sub' }, '—');
+  // Clicável igual ao painel da Amazon: a tarifa é a linha que mais gera
+  // dúvida, e o detalhamento por tipo responde no mesmo clique.
+  return h('div', {},
+    h('button', {
+      className: 'shp-link-btn',
+      attrs: { type: 'button', 'aria-label': 'Ver detalhamento das tarifas de ' + (it.nome || it.id) },
+      on: { click: () => { estado.margem.detalheId = it.id; desenhar(); } },
+    }, dinheiro(it.taxaMediaUn, it.moeda)),
+    it.taxaParcial && h('div', { className: 'shp-sub' }, 'média de parte das vendas'));
+}
+
+/** @param {ItemMargemShopee} it */
+function celulaAds(it) {
+  if (it.adsGasto == null) return h('span', { className: 'shp-sub' }, 'Sem acesso');
+  if (it.adsGasto === 0) return h('span', { className: 'shp-sub' }, 'Sem anúncio');
+  return h('div', {},
+    h('strong', {}, dinheiro(it.adsGasto, it.moeda)),
+    it.adsGastoUn != null && h('div', { className: 'shp-sub' }, `${dinheiro(it.adsGastoUn, it.moeda)} / unidade`),
+    it.adsRateado && h('div', { className: 'shp-sub' }, 'rateado entre produtos da campanha'));
+}
+
+/** @param {ItemMargemShopee} it */
+function celulaCustoMargem(it) {
+  const custoUn = estado.custos[CHAVE_CUSTO(it.id)];
+  const campoCusto = Input({
+    type: 'text',
+    placeholder: 'Digite o custo',
+    value: custoUn != null ? num(custoUn) : '',
+    attrs: { inputmode: 'decimal', 'aria-label': 'Custo do produto, em reais, de ' + (it.nome || it.id) },
+    on: {
+      change: (e) => salvarCusto(it.id, /** @type {HTMLInputElement} */ (e.target).value),
+      keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
+    },
   });
-}
 
-/** @param {any} analise */
-function painelAnalise(analise) {
-  if (!analise) return h('p', { style: { color: 'var(--text-muted)', padding: '0.75rem 0' } }, 'Carregando análise…');
-  if (analise.erro) return h('p', { style: { color: 'var(--danger)', padding: '0.75rem 0' } }, 'Não foi possível carregar a análise deste produto.');
-
-  const item = analise.item || {};
-  const reviews = analise.reviews;
-  return h('div', { className: 'shp-analise' },
-    h('div', { className: 'shp-analise-grid' },
-      h('div', {}, h('span', { style: { color: 'var(--text-muted)' } }, 'Preço'), h('strong', {}, dinheiro(item.preco, item.moeda))),
-      h('div', {}, h('span', { style: { color: 'var(--text-muted)' } }, 'Estoque'), h('strong', {}, item.estoque != null ? item.estoque.toLocaleString('pt-BR') : '—')),
-      h('div', {}, h('span', { style: { color: 'var(--text-muted)' } }, 'SKU'), h('strong', {}, item.sku || '—')),
-      h('div', {}, h('span', { style: { color: 'var(--text-muted)' } }, 'Avaliação média'), h('strong', {}, reviews && reviews.average != null ? `${estrelas(reviews.average)} (${reviews.average})` : '—'))),
-    reviews && reviews.latest && reviews.latest.length > 0 && h('div', { style: { marginTop: '0.75rem' } },
-      h('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } }, 'Últimas avaliações:'),
-      reviews.latest.map((/** @type {any} */ r) => h('div', { style: { padding: '0.35rem 0', borderTop: '1px solid var(--border)' } },
-        h('span', {}, estrelas(r.rate)), r.comment && h('span', { style: { marginLeft: '0.5rem' } }, r.comment)))));
-}
-
-function blocoProdutos() {
-  if (!estado.produtos.length && !estado.produtosCarregando) {
-    return Card({
-      eyebrow: 'Shopee', title: 'Produtos',
-      children: EmptyState({ icon: 'inventory_2', title: 'Nenhum produto ativo encontrado', children: 'Produtos cadastrados e ativos nesta loja aparecem aqui.' }),
-    });
+  if (it.unidades === 0) {
+    return h('div', {}, campoCusto, h('span', { className: 'shp-sub' }, 'Não vendeu no período — o gasto com anúncio é prejuízo direto'));
   }
-  return Card({
-    eyebrow: 'Shopee', title: 'Produtos (clique para ver preço, estoque e avaliações)',
-    children: h('div', {},
+  if (it.taxaMediaUn == null) {
+    return h('div', {}, campoCusto, h('span', { className: 'shp-sub' }, 'Sem tarifa calculada'));
+  }
+  const c = contaMargemItem(it);
+  if (!c) return h('div', {}, campoCusto, h('span', { className: 'shp-sub' }, 'Digite o custo para ver a margem'));
+  const lucro = c.lucroUn >= 0;
+  return h('div', {}, campoCusto,
+    h('strong', { className: lucro ? 'shp-lucro' : 'shp-prejuizo' },
+      `${lucro ? 'Lucro' : 'Prejuízo'}: ${dinheiro(Math.abs(c.lucroUn), it.moeda)} (${(c.lucroPct * 100).toFixed(1).replace('.', ',')}%)`));
+}
+
+function blocoMargem() {
+  const m = estado.margem;
+  const campoImposto = Input({
+    type: 'text',
+    value: num(estado.impostoPct),
+    attrs: { inputmode: 'decimal', 'aria-label': 'Alíquota de imposto sobre a venda, em porcentagem' },
+    on: {
+      change: (e) => {
+        const v = lerNumero(/** @type {HTMLInputElement} */ (e.target).value);
+        if (v == null || v >= 100) return;
+        estado.impostoPct = v;
+        desenhar();
+        salvarImposto(v);
+      },
+    },
+  });
+
+  const cabecalho = h('div', { className: 'shp-margem-topo' },
+    h('label', { className: 'shp-sub' }, 'Imposto sobre a venda (%)'),
+    campoImposto,
+    h('span', { className: 'shp-nota' }, 'Mesmo valor usado no Catálogos e no Patrocinados do Mercado Livre.'));
+
+  let corpo;
+  if (m.carregando && !m.itens.length) {
+    corpo = h('p', { className: 'shp-sub' }, 'Somando as tarifas de cada pedido e o gasto das campanhas…');
+  } else if (m.erro) {
+    corpo = h('div', {},
+      Alert({ tone: 'danger', title: 'Erro ao calcular a margem', children: m.erro }),
+      h('div', { className: 'shp-margem-acao' },
+        Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })));
+  } else if (!m.carregouUmaVez) {
+    corpo = h('div', {},
+      h('p', { className: 'shp-sub' }, 'Calcula o que sobra de cada produto depois da tarifa da Shopee, do gasto com anúncios, do imposto e do custo do produto.'),
+      Button({ variant: 'primary', children: 'Calcular margem', disabled: m.carregando, on: { click: () => buscarMargem() } }));
+  } else if (!m.itens.length) {
+    corpo = EmptyState({
+      icon: 'inventory_2',
+      title: 'Nenhum produto com venda ou anúncio no período',
+      children: 'Quando houver vendas ou campanhas ativas nos últimos 30 dias, cada produto aparece aqui com a margem calculada.',
+    });
+  } else {
+    corpo = h('div', {},
+      m.carregando && h('p', { className: 'shp-sub' },
+        `Carregando o período… ${m.pedidosAnalisados} pedido(s) lidos até agora.`),
+      m.ads && !m.ads.disponivel && Alert({
+        tone: 'warning', title: 'Gasto com anúncios indisponível',
+        children: 'A loja não liberou o módulo de Anúncios na Shopee Open Platform, então a margem abaixo ainda não desconta o custo de ADS. O resto do cálculo (tarifa, imposto e custo) está completo.',
+      }),
+      m.cortado && !m.carregando && Alert({
+        tone: 'warning', title: 'A varredura parou antes de fechar os 30 dias',
+        children: 'Os números abaixo cobrem só os pedidos já lidos. Clique em "Continuar" para completar o período.',
+      }),
       DataTable({
         columns: [
-          { key: 'nome', label: 'Produto', primary: true, render: (/** @type {ProdutoShopee} */ p) => h('button', { className: 'shp-link-btn', on: { click: () => abrirAnalise(p.id) } }, p.nome || p.id) },
-          { key: 'preco', label: 'Preço', align: 'right', render: (/** @type {ProdutoShopee} */ p) => dinheiro(p.preco, 'BRL') },
-          { key: 'estoque', label: 'Estoque', align: 'right', render: (/** @type {ProdutoShopee} */ p) => (p.estoque != null ? p.estoque.toLocaleString('pt-BR') : '—') },
+          { key: 'produto', label: 'Produto', primary: true, render: celulaProduto },
+          { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => it.unidades.toLocaleString('pt-BR') },
+          { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
+          { key: 'taxa', label: 'Tarifa Shopee (un.)', align: 'right', render: celulaTaxa },
+          { key: 'ads', label: 'Gasto com ADS', align: 'right', render: celulaAds },
+          { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
         ],
-        rows: estado.produtos,
+        rows: m.itens,
       }),
-      estado.analiseAberta && estado.produtos.some((p) => p.id === estado.analiseAberta)
-        && painelAnalise(estado.analisePorProduto[estado.analiseAberta]),
-      estado.produtosProximoOffset != null && h('div', { style: { textAlign: 'center', marginTop: '1rem' } },
-        Button({
-          variant: 'outline', size: 'sm',
-          children: estado.produtosCarregando ? 'Carregando…' : 'Carregar mais produtos',
-          disabled: estado.produtosCarregando,
-          on: { click: () => buscarProdutos(estado.produtosProximoOffset || undefined) },
-        }))),
+      h('div', { className: 'shp-margem-acao' },
+        h('span', { className: 'shp-sub' },
+          `${m.pedidosAnalisados} pedido(s) analisado(s)`
+          + (m.pedidosComErro ? `, ${m.pedidosComErro} com erro` : '')
+          + (m.ads && m.ads.disponivel ? ` · ${m.ads.campanhasComGasto} campanha(s) com gasto` : '')
+          + (m.cortado ? ' · período ainda incompleto' : ' · período completo')),
+        h('span', { className: 'shp-margem-botoes' },
+          m.cortado && Button({ variant: 'primary', size: 'sm', children: 'Continuar', disabled: m.carregando, on: { click: () => buscarMargem(false) } }),
+          Button({ variant: 'outline', size: 'sm', children: 'Recalcular do zero', disabled: m.carregando, on: { click: () => buscarMargem(true) } }))));
+  }
+
+  // Recolhido por padrão, igual ao painel da Amazon: o card "Quanto está
+  // sobrando líquido" lá em cima já responde a pergunta do dia a dia, e
+  // cadastrar custo é ação pontual, não algo que precisa ficar sempre aberto.
+  return Card({
+    compact: true,
+    eyebrow: 'Shopee · margem',
+    children: h('details', {
+      className: 'shp-detalhe',
+      attrs: { open: estado.ui.custoAberto },
+      on: { toggle: (e) => { estado.ui.custoAberto = /** @type {HTMLDetailsElement} */ (e.target).open; } },
+    },
+      h('summary', {}, 'Cadastrar custo por produto'),
+      h('div', { className: 'shp-detalhe-corpo' }, cabecalho, corpo)),
   });
 }
 
-/** @param {AvaliacaoShopee} r */
-function linhaReview(r) {
-  return h('div', { style: { padding: '0.6rem 0', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', gap: '1rem' } },
-    h('div', {},
-      !r.is_read && Badge({ tone: 'accent', dot: true, children: 'Novo' }),
-      h('strong', {}, r.item_name || r.shopee_item_id),
-      h('div', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } }, estrelas(r.rating), r.comment ? ` — ${r.comment}` : '')),
-    h('span', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', whiteSpace: 'nowrap' } }, dataCurta(r.reviewed_at)));
-}
+// Gasto com anúncios por produto — equivalente ao bloco "Gasto por produto
+// anunciado" do painel da Amazon. Os dados vêm junto com a margem, numa
+// chamada só, então não há busca separada aqui.
+function blocoAnunciosShopee() {
+  const m = estado.margem;
+  if (!m.carregouUmaVez || m.carregando) return null;
 
-function blocoAvaliacoes() {
-  if (!estado.reviews.length && !estado.reviewsCarregando) {
+  if (m.ads && !m.ads.disponivel) {
     return Card({
-      eyebrow: 'Shopee', title: 'Avaliações',
-      children: EmptyState({ icon: 'star', title: 'Nenhuma avaliação encontrada ainda', children: 'Verificamos automaticamente a cada hora — quando houver avaliações novas, elas aparecem aqui.' }),
+      eyebrow: 'Shopee · anúncios',
+      children: EmptyState({
+        icon: 'ads_click',
+        title: 'Gasto com anúncios indisponível',
+        children: 'A loja não tem o módulo de Anúncios liberado na Shopee Open Platform. A margem acima está calculada sem o custo de anúncios — tarifa, imposto e custo do produto seguem corretos.',
+      }),
     });
   }
+
+  const comAds = m.itens.filter((it) => (it.adsGasto || 0) > 0);
+  if (!comAds.length) {
+    const a = m.ads;
+    // A loja gastou com anúncios, mas nenhuma campanha veio ligada a um
+    // produto: isso é falha de leitura, não ausência de anúncio, e dizer
+    // "nenhum produto com gasto" aqui seria mentira.
+    if (a && (a.gastoLoja || 0) > 0) {
+      return Card({
+        eyebrow: 'Shopee · anúncios',
+        children: Alert({
+          tone: 'warning',
+          title: `A loja gastou ${dinheiro(a.gastoLoja, 'BRL')} em anúncios, mas não consegui ligar esse gasto aos produtos`,
+          children: 'A Shopee informou o total da loja, porém não devolveu nenhuma campanha por produto. Até isso ser resolvido, a margem abaixo não desconta o custo de anúncios.',
+        }),
+      });
+    }
+    return Card({
+      eyebrow: 'Shopee · anúncios',
+      children: EmptyState({
+        icon: 'ads_click',
+        title: 'Nenhum gasto com anúncios nos últimos 30 dias',
+        children: a && a.campanhas > 0
+          ? `${a.campanhas} campanha(s) encontrada(s), nenhuma com gasto no período.`
+          : 'Nenhuma campanha ativa foi encontrada nesta loja. Quando houver gasto, cada produto aparece aqui.',
+      }),
+    });
+  }
+
+  const totalGasto = comAds.reduce((s, it) => s + (it.adsGasto || 0), 0);
+  const totalGmv = comAds.reduce((s, it) => s + (it.adsGmv || 0), 0);
+
   return Card({
-    eyebrow: 'Shopee' + (estado.reviewsUnread > 0 ? ` · ${estado.reviewsUnread} não lida(s)` : ''),
-    title: 'Avaliações (último comentário de cada produto)',
+    eyebrow: 'Shopee · anúncios' + (m.ads ? ` · ${m.ads.campanhasComGasto} campanha(s) com gasto` : ''),
+    title: 'Gasto por produto anunciado (30 dias)',
     children: h('div', {},
-      estado.reviewsUnread > 0 && h('div', { style: { textAlign: 'right', marginBottom: '0.5rem' } },
-        Button({ variant: 'secondary', size: 'sm', children: 'Marcar todas como lidas', on: { click: marcarTodasLidas } })),
-      estado.reviews.map(linhaReview)),
+      h('div', { className: 'shp-numeros' },
+        cartaoNumero('Gasto total', dinheiro(totalGasto, 'BRL')),
+        cartaoNumero('Vendas atribuídas', dinheiro(totalGmv, 'BRL')),
+        cartaoNumero('Retorno', totalGasto > 0 ? (totalGmv / totalGasto).toFixed(2).replace('.', ',') + 'x' : '—',
+          totalGmv >= totalGasto ? 'var(--success)' : 'var(--danger)',
+          'Vendas atribuídas ÷ gasto')),
+      DataTable({
+        columns: [
+          { key: 'produto', label: 'Produto', primary: true, render: celulaProduto },
+          { key: 'impressoes', label: 'Impressões', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => (it.adsImpressoes || 0).toLocaleString('pt-BR') },
+          { key: 'cliques', label: 'Cliques', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => (it.adsCliques || 0).toLocaleString('pt-BR') },
+          { key: 'gasto', label: 'Gasto', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => dinheiro(it.adsGasto, it.moeda) },
+          { key: 'gmv', label: 'Vendas atribuídas', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => dinheiro(it.adsGmv, it.moeda) },
+          { key: 'resultado', label: 'Vendas − gasto', align: 'right', render: celulaResultadoAds },
+        ],
+        rows: [...comAds].sort((a, b) => (b.adsGasto || 0) - (a.adsGasto || 0)),
+      })),
   });
+}
+
+/** @param {ItemMargemShopee} it */
+function celulaResultadoAds(it) {
+  const resultado = (it.adsGmv || 0) - (it.adsGasto || 0);
+  return h('strong', { className: resultado >= 0 ? 'shp-lucro' : 'shp-prejuizo' }, dinheiro(resultado, it.moeda));
 }
 
 function blocoStatus() {
@@ -347,7 +734,13 @@ function blocoStatus() {
 function tela() {
   if (estado.status && !estado.status.connected) return h('div', { className: 'shp-grid' }, blocoStatus());
   if (estado.status == null) return h('div', { className: 'shp-grid' }, blocoStatus());
-  return h('div', { className: 'shp-grid' }, blocoResumo(), blocoPedidos(), blocoProdutos(), blocoAvaliacoes());
+  // Mesma ordem do painel da Amazon: a resposta primeiro (visão líquida),
+  // depois o que explica (anúncios), e por último a ação pontual (cadastrar
+  // custo) — sem resumo de 30 dias, lista de produtos nem avaliações, por
+  // pedido do usuário.
+  return h('div', { className: 'shp-grid' },
+    blocoVisaoLiquida(), blocoAnunciosShopee(), blocoMargem(),
+    modalDetalheMargem());
 }
 
 function desenhar() {

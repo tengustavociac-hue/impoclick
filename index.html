@@ -116,7 +116,7 @@
     <link rel="stylesheet" href="lote.css?v=3">
     <link rel="stylesheet" href="patrocinados.css?v=4">
     <link rel="stylesheet" href="admin.css?v=3">
-    <link rel="stylesheet" href="ml-painel.css?v=5">
+    <link rel="stylesheet" href="ml-painel.css?v=6">
     <link rel="stylesheet" href="ml-conexao.css">
     <link rel="stylesheet" href="amazon-painel.css?v=1">
     <link rel="stylesheet" href="shopee-painel.css?v=1">
@@ -812,6 +812,10 @@
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
                     <span>Marketplaces</span>
                 </button>
+                <button class="nav-item" data-view="view-product-costs">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                    <span>Custos de produto</span>
+                </button>
 
                 <span class="nav-eyebrow">Mercado Livre</span>
                 <button class="nav-item" data-view="view-ml-painel">
@@ -856,6 +860,18 @@
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 15 4-5 4 3 5-7"/></svg>
                     <span>Painel</span>
                 </button>
+                <div class="nav-dropdown-group" data-subgroup="amazon-monitoramento">
+                    <button class="nav-item nav-subgroup-toggle" type="button" aria-expanded="false">
+                        <span>Monitoramento</span>
+                        <svg class="chevron" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <div class="nav-dropdown-items hidden">
+                        <button class="nav-subitem" data-view="view-amazon-promotions">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+                            <span>Promoções</span>
+                        </button>
+                    </div>
+                </div>
 
                 <span class="nav-eyebrow">Shopee</span>
                 <button class="nav-item" data-view="view-shopee-painel">
@@ -3156,6 +3172,11 @@
             </section>
         </div>
 
+        <!-- VIEW: Custos de produto (tabela unificada de custo por SKU) -->
+        <div id="view-product-costs" class="view-panel hidden">
+            <div id="custos-produto-raiz"></div>
+        </div>
+
         <!-- VIEW: Central de Ajuda / FAQ -->
         <div id="view-ml-painel" class="view-panel hidden">
             <!-- Painel do Mercado Livre: montado por ml-painel.js. -->
@@ -3165,6 +3186,11 @@
         <div id="view-amazon-painel" class="view-panel hidden">
             <!-- Painel da Amazon: montado por amazon-painel.js. -->
             <div id="amazon-painel-raiz"></div>
+        </div>
+
+        <div id="view-amazon-promotions" class="view-panel hidden">
+            <!-- Monitoramento de promoções da Amazon: montado por amazon-promotions.js. -->
+            <div id="amazon-promotions-raiz"></div>
         </div>
 
         <div id="view-shopee-painel" class="view-panel hidden">
@@ -3284,8 +3310,10 @@
 <script type="module" src="ml-conexao.js"></script>
 <script type="module" src="patrocinados.js?v=4"></script>
 <script type="module" src="admin.js?v=4"></script>
-<script type="module" src="ml-painel.js?v=8"></script>
+<script type="module" src="ml-painel.js?v=9"></script>
 <script type="module" src="amazon-painel.js?v=1"></script>
+<script type="module" src="amazon-promotions.js?v=1"></script>
+<script type="module" src="custos-produto.js?v=2"></script>
 <script type="module" src="shopee-painel.js?v=1"></script>
 </body>
 </html>

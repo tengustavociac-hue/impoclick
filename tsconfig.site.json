@@ -7,6 +7,6 @@
   "compilerOptions": {
     "rootDir": "."
   },
-  "include": ["navio.js", "lote.js", "patrocinados.js", "patrocinados-regras.js", "admin.js", "ml-painel.js", "ml-conexao.js"],
+  "include": ["navio.js", "lote.js", "patrocinados.js", "patrocinados-regras.js", "admin.js", "ml-painel.js", "ml-conexao.js", "shopee-painel.js", "amazon-promotions.js", "custos-produto.js"],
   "exclude": ["design-system/reference/**", "design-system/dist/**"]
 }

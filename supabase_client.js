@@ -213,6 +213,31 @@ window.db = {
             });
         return error ? { erro: erroDeTabela(error) } : { ok: true };
     },
+    // Tabela unificada de custo por SKU (Precificação → Custos de produto):
+    // uma chave só, sem prefixo de plataforma, pra servir Amazon/Shopee/ML ao
+    // mesmo tempo. Tabela NOVA (product_cost_by_sku), à parte de
+    // ml_item_costs — não mexe em nada do que cada painel já faz hoje.
+    async getCustosPorSku() {
+        const { data: s } = await supabaseClient.auth.getSession();
+        if (!s?.session?.user) return { erro: 'sem_sessao' };
+        const uid = s.session.user.id;
+        const { data, error } = await supabaseClient.from('product_cost_by_sku').select('sku, unit_cost').eq('user_id', uid);
+        if (error) return { erro: erroDeTabela(error) };
+        const porSku = {};
+        (data || []).forEach((l) => { porSku[l.sku] = Number(l.unit_cost); });
+        return { dados: { custos: porSku } };
+    },
+    async saveCustoPorSku(sku, unitCost) {
+        const { data: s } = await supabaseClient.auth.getSession();
+        if (!s?.session?.user) return { erro: 'sem_sessao' };
+        const uid = s.session.user.id;
+        const { error } = unitCost == null
+            ? await supabaseClient.from('product_cost_by_sku').delete().eq('user_id', uid).eq('sku', sku)
+            : await supabaseClient.from('product_cost_by_sku').upsert({
+                user_id: uid, sku, unit_cost: unitCost, updated_at: new Date().toISOString(),
+            });
+        return error ? { erro: erroDeTabela(error) } : { ok: true };
+    },
     async saveAdsTax(pct) {
         const { data: s } = await supabaseClient.auth.getSession();
         if (!s?.session?.user) return { erro: 'sem_sessao' };
