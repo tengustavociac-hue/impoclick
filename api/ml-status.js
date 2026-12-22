@@ -1602,8 +1602,6 @@ function parseRelatorioCatalogoAmazon(texto) {
     const idx = (nome) => cabecalho.indexOf(nome);
     const iSku = idx('seller-sku');
     const iTitulo = idx('item-name');
-    const iQtd = idx('quantity');
-    const iStatus = idx('status');
     // asin1 é a coluna padrão desse relatório (All Listings Report) — usada
     // só pra montar o link "ver na Amazon" (pedido do usuário), já que o
     // Finances API (margem) não devolve ASIN, só SKU.
@@ -1615,10 +1613,12 @@ function parseRelatorioCatalogoAmazon(texto) {
     const vistos = new Map();
     for (let i = 1; i < linhas.length; i++) {
         const campos = linhas[i].split('\t');
-        // "Ativo e à venda": status Active (quando a coluna existe) e estoque
-        // acima de zero (quando a coluna existe) — mesmo raciocínio do ML/Shopee.
-        if (iStatus !== -1 && (campos[iStatus] || '').trim().toLowerCase() !== 'active') continue;
-        if (iQtd !== -1 && !(Number(campos[iQtd]) > 0)) continue;
+        // Guarda TODO SKU do relatório, ativo ou não: a visão geral da
+        // Amazon (handleAmazonMargem) usa este cache pra achar o nome/ASIN de
+        // qualquer produto que vendeu nos últimos 30 dias, mesmo um que hoje
+        // esteja pausado ou sem estoque — filtrar aqui por "ativo e à venda"
+        // (como antes) deixava esses produtos sem nome na visão geral, sem
+        // jeito de recuperar depois (o relatório bruto já tinha sido descartado).
         const skuBruto = (campos[iSku] || '').trim();
         const skuNorm = normalizarSkuAmazon(skuBruto);
         if (!skuNorm || vistos.has(skuNorm)) continue;

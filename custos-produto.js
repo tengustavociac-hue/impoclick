@@ -358,7 +358,7 @@ function blocoAmazon() {
   if (p.concluido) {
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '0.35rem' } },
       Badge({ tone: 'success', icon: 'check_circle', children: 'Amazon: catálogo completo carregado' }),
-      h('span', { style: { fontSize: '0.78rem', color: 'var(--text-muted)' } }, `${p.itens.length} produto(s) ativo(s) encontrado(s)`),
+      h('span', { style: { fontSize: '0.78rem', color: 'var(--text-muted)' } }, `${p.itens.length} produto(s) encontrado(s)`),
       Button({
         variant: 'outline', size: 'sm',
         children: r.verificando ? 'Atualizando…' : 'Gerar relatório de novo',
