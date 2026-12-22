@@ -284,8 +284,11 @@ function resumoLiquidoMargem() {
     const c = contaMargemItem(it);
     if (!c) continue;
     // Tarifa parcial ou período cortado: o lucro por unidade ainda não
-    // fecha, então usa o valor antes de Ads e marca com asterisco.
-    const amostraIncompleta = (estado.margem.cortado || it.taxaParcial) && c.adsUn > 0;
+    // fecha, então usa o valor antes de Ads e marca com asterisco. Usa
+    // gastoAdsPeriodo (não afetado pelo corte) em vez de adsUn — adsUn já
+    // vem zerado quando cortado (ver derivarItensMargem), o que escondia o
+    // aviso de amostra incompleta bem quando ele era mais necessário.
+    const amostraIncompleta = (estado.margem.cortado || it.taxaParcial) && c.gastoAdsPeriodo > 0;
     const lucroUn = amostraIncompleta ? c.lucroPreAdsUn : c.lucroUn;
     const lucroPct = amostraIncompleta ? c.lucroPreAdsPct : c.lucroPct;
     linhas.push({ id: it.id, nome: it.nome || it.id, link: it.link, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroUn, lucroPct, amostraIncompleta });

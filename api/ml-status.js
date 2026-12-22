@@ -317,16 +317,19 @@ async function handleAmazonMargem(req, res, userId) {
         if (nextToken) await esperar(AMAZON_MARGEM_PAUSA_MS);
     } while (nextToken);
 
-    // ASIN só existe no relatório de catálogo (cache em profiles, gerado à
-    // parte em Custos de produto) — o Finances API não devolve ASIN, só SKU.
-    // Sem relatório gerado ainda, o item fica sem link (não é erro).
+    // ASIN e nome do produto só existem no relatório de catálogo (cache em
+    // profiles, gerado à parte em Custos de produto) — o Finances API não
+    // devolve nenhum dos dois, só SKU. Sem relatório gerado ainda, o item
+    // fica sem link e sem nome (não é erro).
     let asinPorSku = {};
+    let tituloPorSku = {};
     try {
         const { data: perfilAsin } = await supabaseAdmin.from('profiles').select('amazon_catalog_items').eq('id', userId).maybeSingle();
         for (const it of (perfilAsin && perfilAsin.amazon_catalog_items) || []) {
             if (it.sku && it.asin) asinPorSku[it.sku] = it.asin;
+            if (it.sku && it.titulo) tituloPorSku[it.sku] = it.titulo;
         }
-    } catch (e) { /* sem cache, item fica sem link */ }
+    } catch (e) { /* sem cache, item fica sem link e sem nome */ }
 
     // Valores BRUTOS (somas, não médias por unidade) — o front acumula isso
     // de várias páginas (uma por nextToken) antes de derivar
@@ -342,6 +345,7 @@ async function handleAmazonMargem(req, res, userId) {
             moeda: it.moeda,
             pedidos: it.pedidos,
             asin: asinPorSku[normalizarSkuAmazon(it.sku)] || null,
+            titulo: tituloPorSku[normalizarSkuAmazon(it.sku)] || null,
         }))
         .sort((a, b) => b.unidades - a.unidades);
 

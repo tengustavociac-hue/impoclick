@@ -28,7 +28,7 @@ import { Card, Button, Alert, EmptyState, DataTable, Input, h } from './design-s
 /**
  * @typedef {{ sku: string, unidades: number, precoMedioUn: number | null,
  *   taxaMediaUn: number | null, taxasPorTipo: Array<{ tipo: string, valorUn: number | null }>,
- *   moeda: string | null, pedidos: number, asin: string | null }} ItemMargem
+ *   moeda: string | null, pedidos: number, asin: string | null, titulo: string | null }} ItemMargem
  */
 
 // Rótulos conhecidos de FeeType da Amazon (Finances API) — qualquer tipo que
@@ -432,16 +432,17 @@ async function salvarCusto(sku, texto) {
 // Soma as somas BRUTAS de uma página nova (offset) às já acumuladas — nunca
 // sobrescreve, senão cada clique em "continuar carregando" apagaria o que já
 // tinha sido somado nas páginas anteriores.
-/** @param {Array<{ sku: string, unidades: number, receita: number, taxas: number, porTipo: Record<string, number>, moeda: string | null, pedidos: number, asin: string | null }>} lote */
+/** @param {Array<{ sku: string, unidades: number, receita: number, taxas: number, porTipo: Record<string, number>, moeda: string | null, pedidos: number, asin: string | null, titulo: string | null }>} lote */
 function mesclarBrutoMargem(lote) {
   for (const it of lote) {
-    const atual = estado.margem.bruto[it.sku] || { sku: it.sku, unidades: 0, receita: 0, taxas: 0, porTipo: {}, moeda: null, pedidos: 0, asin: null };
+    const atual = estado.margem.bruto[it.sku] || { sku: it.sku, unidades: 0, receita: 0, taxas: 0, porTipo: {}, moeda: null, pedidos: 0, asin: null, titulo: null };
     atual.unidades += it.unidades;
     atual.receita += it.receita;
     atual.taxas += it.taxas;
     atual.pedidos += it.pedidos;
     atual.moeda = atual.moeda || it.moeda;
     atual.asin = atual.asin || it.asin;
+    atual.titulo = atual.titulo || it.titulo;
     Object.entries(it.porTipo || {}).forEach(([tipo, valor]) => {
       atual.porTipo[tipo] = (atual.porTipo[tipo] || 0) + valor;
     });
@@ -463,6 +464,7 @@ function derivarItensMargem() {
       moeda: it.moeda,
       pedidos: it.pedidos,
       asin: it.asin,
+      titulo: it.titulo,
     }))
     .sort((a, b) => b.unidades - a.unidades);
 }
@@ -722,7 +724,7 @@ function resumoLiquidoMargem() {
     // Com amostra parcial o rateio de Ads ficaria inflado, então a margem
     // mostrada é a de antes de Ads — a mesma base do lucroUn acima.
     const lucroPct = amostraIncompleta ? c.lucroPreAdsPct : c.lucroPct;
-    linhas.push({ sku: it.sku, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroPct, amostraIncompleta, asin: it.asin });
+    linhas.push({ sku: it.sku, nome: it.titulo || it.sku, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroPct, amostraIncompleta, asin: it.asin });
   }
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
   const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
@@ -782,12 +784,12 @@ function blocoVisaoLiquida() {
     const positivo = l.lucroTotal >= 0;
     const largura = Math.max(2, Math.round((Math.abs(l.lucroTotal) / maxAbs) * 50));
     const nomeTag = l.asin
-      // Clicar no SKU abre o anúncio de verdade na Amazon; o valor abre o
+      // Clicar no nome abre o anúncio de verdade na Amazon; o valor abre o
       // detalhamento. Dois elementos clicáveis, não um só — <a> dentro de
       // <button> seria HTML inválido.
       ? h('a', { className: 'amp-liquido-sku', attrs: { href: `https://www.amazon.com.br/dp/${l.asin}`, target: '_blank', rel: 'noopener noreferrer', title: 'Abrir anúncio na Amazon' } },
-        l.sku, h('span', { className: 'amp-liquido-vendas' }, l.unidades + ' venda(s)'))
-      : h('span', { className: 'amp-liquido-sku' }, l.sku, h('span', { className: 'amp-liquido-vendas' }, l.unidades + ' venda(s)'));
+        l.nome, h('span', { className: 'amp-liquido-vendas' }, l.unidades + ' venda(s)'))
+      : h('span', { className: 'amp-liquido-sku' }, l.nome, h('span', { className: 'amp-liquido-vendas' }, l.unidades + ' venda(s)'));
     return h('div', { className: 'amp-liquido-item' },
       nomeTag,
       h('button', {
