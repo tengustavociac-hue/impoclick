@@ -49,11 +49,20 @@ const estado = {
     /** @type {string | null} */
     erro: null,
     importando: false,
+    // true enquanto espera o bloqueio temporário do Tiny (excesso de
+    // acessos) passar, antes de tentar de novo o mesmo trecho.
+    aguardando: false,
     processados: 0,
     total: 0,
     atualizados: 0,
   },
 };
+
+// Tiny bloqueia por um tempo depois de excesso de acessos — espera antes de
+// tentar de novo o MESMO trecho, até um teto de tentativas (senão fica preso
+// num laço pedindo pro usuário aguardar pra sempre).
+const TINY_RETRY_ESPERA_MS = 25000;
+const TINY_RETRY_MAX = 4;
 
 /** @param {string} path @param {number} [timeoutMs] @param {{method?: string, body?: string}} [opts] */
 async function apiFetch(path, timeoutMs, opts) {
@@ -247,12 +256,14 @@ async function importarCustoTiny() {
   if (!semCusto.length) return;
   estado.tiny.importando = true;
   estado.tiny.erro = null;
+  estado.tiny.aguardando = false;
   estado.tiny.total = semCusto.length;
   estado.tiny.processados = 0;
   estado.tiny.atualizados = 0;
   desenhar();
 
   let offset = 0;
+  let tentativasLimite = 0;
   try {
     do {
       const qs = new URLSearchParams({ skus: semCusto.join(','), offset: String(offset) });
@@ -265,6 +276,22 @@ async function importarCustoTiny() {
       }
       estado.tiny.processados = r.processados;
       offset = r.proximoOffset;
+      if (r.limitado) {
+        // O Tiny recusa por excesso de acessos — não é erro definitivo:
+        // espera um pouco e tenta de novo o MESMO trecho (proximoOffset já
+        // aponta pra onde parou), até um teto de tentativas.
+        tentativasLimite++;
+        if (tentativasLimite > TINY_RETRY_MAX) {
+          estado.tiny.erro = `O Tiny seguiu bloqueando por excesso de acessos mesmo depois de ${TINY_RETRY_MAX} tentativas — aguarde alguns minutos e clique em "Importar custo do Tiny" de novo (${estado.tiny.atualizados} custo(s) já preenchido(s) até agora).`;
+          break;
+        }
+        estado.tiny.aguardando = true;
+        desenhar();
+        await new Promise((resolve) => setTimeout(resolve, TINY_RETRY_ESPERA_MS));
+        estado.tiny.aguardando = false;
+      } else {
+        tentativasLimite = 0;
+      }
       desenhar();
     } while (offset != null);
     // Terminou sem erro e sem achar nada: provavelmente nenhum SKU bateu com
@@ -275,6 +302,7 @@ async function importarCustoTiny() {
     }
   } finally {
     estado.tiny.importando = false;
+    estado.tiny.aguardando = false;
     desenhar();
   }
 }
@@ -406,7 +434,7 @@ function blocoTiny() {
         Badge({ tone: 'success', icon: 'check_circle', children: 'Conectado' }),
         Button({
           variant: 'primary', size: 'sm',
-          children: t.importando ? `Importando… (${t.processados}/${t.total})` : 'Importar custo do Tiny',
+          children: t.aguardando ? 'Aguardando o Tiny liberar…' : t.importando ? `Importando… (${t.processados}/${t.total})` : 'Importar custo do Tiny',
           disabled: t.importando || semCusto === 0,
           on: { click: importarCustoTiny },
         }),

@@ -48,7 +48,11 @@ const AMAZON_FEE_TIPO_ROTULO = {
   ShippingChargeback: 'Estorno de frete',
 };
 
-const estado = {
+// Exportado (junto com abrir/resumoLiquidoMargem) pro painel consolidado da
+// página inicial (home-resumo.js) reusar a MESMA busca/conta — sem isso,
+// o resumo geral duplicaria a lógica de taxas/Ads/custo e podia divergir
+// do painel da Amazon.
+export const estado = {
   /** @type {{ connected: boolean, motivo?: string, error?: string } | null} */
   status: null,
   ads: {
@@ -713,7 +717,7 @@ function contaMargemItem(it) {
 // pra ver numa pergunta só: "estou perdendo dinheiro?". Quem ainda não tem
 // custo cadastrado fica de fora da conta (sem custo não dá pra saber).
 /** @returns {{ vendasTotais: number, linhas: Array<{ sku: string, unidades: number, moeda: string | null, lucroTotal: number, lucroPct: number, amostraIncompleta: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, moeda: string | null }} */
-function resumoLiquidoMargem() {
+export function resumoLiquidoMargem() {
   const vendasTotais = estado.margem.itens.reduce((s, it) => s + it.unidades, 0);
   const linhas = [];
   for (const it of estado.margem.itens) {
@@ -1038,7 +1042,7 @@ function desenhar() {
 }
 
 let carregouUmaVez = false;
-async function abrir() {
+export async function abrir() {
   desenhar();
   if (!carregouUmaVez) {
     carregouUmaVez = true;

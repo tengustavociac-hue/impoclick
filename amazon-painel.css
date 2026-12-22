@@ -81,6 +81,16 @@ a.amp-liquido-sku:focus-visible {
 .amp-liquido-valor.is-positivo { color: var(--success); }
 .amp-liquido-valor.is-negativo { color: var(--danger); }
 
+/* Resumo consolidado da página inicial (home-resumo.js): mesma classe num
+   <span> sem clique nenhum — sem o cursor/sublinhado que sugerem botão. */
+.amp-liquido-valor.is-estatico {
+    cursor: default;
+}
+.amp-liquido-valor.is-estatico:hover,
+.amp-liquido-valor.is-estatico:focus-visible {
+    text-decoration: none;
+}
+
 .amp-liquido-trilha {
     grid-column: 1 / -1;
     position: relative;

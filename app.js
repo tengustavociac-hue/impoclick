@@ -8720,6 +8720,11 @@ async function renderHomeDashboard() {
     const view = document.getElementById('view-home');
     if (!view) return;
 
+    // Resumo consolidado ML+Shopee+Amazon — módulo à parte (home-resumo.js),
+    // chamado daqui porque é o único ponto em comum entre login, troca de
+    // tela e os outros gatilhos que já recarregam o painel inicial.
+    if (typeof window.__renderHomeResumo === 'function') window.__renderHomeResumo();
+
     const historyList = await getHistorySummaryList();
 
     const continueCard = document.getElementById('home-continue-card');

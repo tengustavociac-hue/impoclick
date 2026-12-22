@@ -51,11 +51,13 @@ const PERIODOS = [7, 30, 60, 90];
 const CACHE_ADS_PAINEL = 'impoclick-ads-painel';
 const CACHE_HORAS_ADS = 6;
 
+// Exportado (junto com abrir/resumoLiquidoMl) pro painel consolidado da
+// página inicial (home-resumo.js) reusar a MESMA busca/conta.
 /** @type {{ resumo: Resumo | null, em: number | null, carregando: boolean, erro: string | null,
  *   dias: number, custos: Record<string, number>, impostoPct: number, erroCustos: string | null, custosCarregados: boolean,
  *   ads: { carregando: boolean, painel: any | null },
  *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null } }} */
-const estado = {
+export const estado = {
   resumo: null, em: null, carregando: false, erro: null,
   dias: 30, custos: {}, impostoPct: 0, erroCustos: null, custosCarregados: false,
   ads: { carregando: false, painel: null },
@@ -129,7 +131,7 @@ async function buscar() {
 }
 
 /** Custo de cada produto e imposto: os mesmos do painel de Patrocinados. */
-async function carregarCustos() {
+export async function carregarCustos() {
   const b = banco();
   if (estado.custosCarregados || !b || typeof b.getAdsMargemDados !== 'function') return;
   const r = await b.getAdsMargemDados();
@@ -199,7 +201,7 @@ function lerPainelAds() {
   return null;
 }
 
-async function buscarPainelAdsSeNecessario() {
+export async function buscarPainelAdsSeNecessario() {
   if (estado.ads.carregando || lerPainelAds()) { desenhar(); return; }
   const chamar = api();
   if (typeof chamar !== 'function') return;
@@ -247,7 +249,7 @@ function contaDoItem(i) {
 // Amazon, mas sem a complicação de amostra parcial (o resumo do ML já vem
 // completo, não paginado aos poucos).
 /** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, temAlgumAds: boolean }} */
-function resumoLiquidoMl() {
+export function resumoLiquidoMl() {
   const r = /** @type {Resumo} */ (estado.resumo);
   const mapaAds = mapaAnunciosAds();
   const linhas = [];
@@ -637,7 +639,7 @@ function desenhar() {
   }
 }
 
-async function abrir() {
+export async function abrir() {
   const cache = lerCache(estado.dias);
   if (cache && !estado.resumo) {
     estado.resumo = cache.resumo;

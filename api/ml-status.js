@@ -1755,32 +1755,46 @@ async function handleTinyCusto(req, res, userId) {
     if (!lote.length) return res.json({ resultados: [], processados: offset, proximoOffset: null, conectado: true });
 
     const resultados = [];
+    // O Tiny bloqueia temporariamente por excesso de acessos ("API Bloqueada
+    // - Excedido o número de acessos à API") quando muitos SKUs são buscados
+    // seguidos — não é erro definitivo. Em vez de derrubar a importação
+    // inteira (e perder o que já tinha dado certo neste lote), para aqui e
+    // devolve `limitado: true` com o MESMO ponto pra retomar; quem chama
+    // decide esperar um pouco e pedir de novo.
+    let limitado = false;
+    let feitos = 0;
     for (const sku of lote) {
-        // produtos.pesquisa.php filtra por texto (nome OU código) — por isso
-        // conferimos o `codigo` de cada resultado em vez de confiar que o
-        // primeiro já é o certo.
-        const busca = await tinyFetch(userId, 'produtos.pesquisa.php', { pesquisa: sku });
-        if (!busca.conectado) return res.json({ resultados: [], processados: offset, proximoOffset: null, conectado: false });
+        try {
+            // produtos.pesquisa.php filtra por texto (nome OU código) — por
+            // isso conferimos o `codigo` de cada resultado em vez de confiar
+            // que o primeiro já é o certo.
+            const busca = await tinyFetch(userId, 'produtos.pesquisa.php', { pesquisa: sku });
+            if (!busca.conectado) return res.json({ resultados, processados: offset + feitos, proximoOffset: offset + feitos, conectado: false });
 
-        const lista = (busca.retorno.produtos || []).map((p) => normalizarProdutoTiny(p.produto));
-        const encontrado = lista.find((p) => p.sku && p.sku.trim().toUpperCase() === sku.trim().toUpperCase());
-        if (!encontrado) continue;
-
-        let custo = encontrado.custo;
-        if (custo == null && encontrado.id) {
-            await esperar(TINY_CUSTO_PAUSA_MS);
-            const detalhe = await tinyFetch(userId, 'produto.obter.php', { id: encontrado.id });
-            if (detalhe.conectado && detalhe.retorno.produto) {
-                custo = normalizarProdutoTiny(detalhe.retorno.produto).custo;
+            const lista = (busca.retorno.produtos || []).map((p) => normalizarProdutoTiny(p.produto));
+            const encontrado = lista.find((p) => p.sku && p.sku.trim().toUpperCase() === sku.trim().toUpperCase());
+            if (encontrado) {
+                let custo = encontrado.custo;
+                if (custo == null && encontrado.id) {
+                    await esperar(TINY_CUSTO_PAUSA_MS);
+                    const detalhe = await tinyFetch(userId, 'produto.obter.php', { id: encontrado.id });
+                    if (detalhe.conectado && detalhe.retorno.produto) {
+                        custo = normalizarProdutoTiny(detalhe.retorno.produto).custo;
+                    }
+                }
+                if (custo != null) resultados.push({ sku, custo });
             }
+        } catch (e) {
+            if (/excedido|bloquead/i.test(e.message || '')) { limitado = true; break; }
+            throw e;
         }
-        if (custo != null) resultados.push({ sku, custo });
+        feitos += 1;
         await esperar(TINY_CUSTO_PAUSA_MS);
     }
 
-    const processados = offset + lote.length;
-    const proximoOffset = processados < skusPedidos.length ? processados : null;
-    res.json({ resultados, processados, proximoOffset, conectado: true });
+    const processados = offset + feitos;
+    const proximoOffset = limitado ? processados : (processados < skusPedidos.length ? processados : null);
+    res.json({ resultados, processados, proximoOffset, conectado: true, limitado });
 }
 
 async function tratarCustosSku(req, res) {

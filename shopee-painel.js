@@ -19,7 +19,9 @@ import { Card, Button, Alert, EmptyState, DataTable, Input, h } from './design-s
  *   link: string | null }} ItemMargemShopee
  */
 
-const estado = {
+// Exportado (junto com abrir/resumoLiquidoMargem) pro painel consolidado da
+// página inicial (home-resumo.js) reusar a MESMA busca/conta.
+export const estado = {
   /** @type {{ connected: boolean, motivo?: string, shopName?: string } | null} */
   status: null,
   margem: {
@@ -280,7 +282,7 @@ function contaMargemItem(it) {
 
 // Agrega a margem de todos os produtos com custo cadastrado: é o que
 // alimenta o card de visão geral no topo.
-function resumoLiquidoMargem() {
+export function resumoLiquidoMargem() {
   const vendasTotais = estado.margem.itens.reduce((s, it) => s + it.unidades, 0);
   const linhas = [];
   for (const it of estado.margem.itens) {
@@ -764,7 +766,7 @@ function desenhar() {
 }
 
 let carregouUmaVez = false;
-async function abrir() {
+export async function abrir() {
   desenhar();
   if (!carregouUmaVez) {
     carregouUmaVez = true;
