@@ -172,10 +172,13 @@ function derivarItensMargem() {
         : [],
       taxaParcial: temTaxa && it.unidadesComTaxa < it.unidades,
       adsGasto: a ? Math.round(a.gasto * 100) / 100 : (estado.margem.ads && estado.margem.ads.disponivel ? 0 : null),
-      // Só rateia o gasto do período quando o período inteiro já foi lido:
-      // com a varredura pela metade, dividir por unidades parciais infla o
-      // custo por unidade.
-      adsGastoUn: a && it.unidades > 0 && !estado.margem.cortado ? a.gasto / it.unidades : null,
+      // Pedido do usuário: o líquido tem que vir sempre com Ads descontado,
+      // nunca escondido — mesmo com o período ainda carregando. Com a
+      // varredura pela metade, dividir o gasto do período pelas unidades já
+      // lidas pode inflar levemente o custo por unidade; por isso o item
+      // some marcado como amostra incompleta (ver resumoLiquidoMargem), não
+      // porque o Ads ficou de fora.
+      adsGastoUn: a && it.unidades > 0 ? a.gasto / it.unidades : null,
       adsRateado: a ? !!a.rateado : false,
       adsCliques: a ? Math.round(a.cliques) : null,
       adsImpressoes: a ? Math.round(a.impressoes) : null,
@@ -260,9 +263,9 @@ function contaMargemItem(it) {
   const preco = it.precoMedioUn;
   if (it.taxaMediaUn == null || custoUn == null || preco == null || preco <= 0) return null;
   const imposto = preco * (estado.impostoPct / 100);
-  // Separa o antes e o depois de Ads: o modal mostra os dois, e quando a
-  // amostra de pedidos vem cortada o "antes" é o único número confiável —
-  // o gasto de anúncio é do período inteiro, mas as unidades não.
+  // Separa o antes e o depois de Ads: o modal mostra os dois, e a visão
+  // geral usa sempre o depois (lucroUn) — pedido do usuário, que não quer
+  // o Ads escondido só porque o período ainda está carregando.
   const lucroPreAdsUn = preco - it.taxaMediaUn - imposto - custoUn;
   // adsGastoUn já vem do servidor dividido pelas unidades do MESMO período
   // de 30 dias, então não precisa normalizar como na Amazon.
@@ -283,14 +286,14 @@ function resumoLiquidoMargem() {
   for (const it of estado.margem.itens) {
     const c = contaMargemItem(it);
     if (!c) continue;
-    // Tarifa parcial ou período cortado: o lucro por unidade ainda não
-    // fecha, então usa o valor antes de Ads e marca com asterisco. Usa
-    // gastoAdsPeriodo (não afetado pelo corte) em vez de adsUn — adsUn já
-    // vem zerado quando cortado (ver derivarItensMargem), o que escondia o
-    // aviso de amostra incompleta bem quando ele era mais necessário.
+    // Tarifa parcial ou período cortado: o custo por unidade do Ads pode
+    // estar levemente inflado (gasto do período inteiro / unidades ainda
+    // parciais) — por isso o asterisco de amostra incompleta. Mas o número
+    // mostrado é sempre o líquido JÁ com Ads descontado: o usuário não quer
+    // o Ads escondido só porque o período ainda está carregando.
     const amostraIncompleta = (estado.margem.cortado || it.taxaParcial) && c.gastoAdsPeriodo > 0;
-    const lucroUn = amostraIncompleta ? c.lucroPreAdsUn : c.lucroUn;
-    const lucroPct = amostraIncompleta ? c.lucroPreAdsPct : c.lucroPct;
+    const lucroUn = c.lucroUn;
+    const lucroPct = c.lucroPct;
     linhas.push({ id: it.id, nome: it.nome || it.id, link: it.link, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroUn, lucroPct, amostraIncompleta });
   }
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
