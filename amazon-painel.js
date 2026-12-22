@@ -922,7 +922,7 @@ function modalDetalheTaxa() {
 
   const cartao = h('div', { className: 'modal-card', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'amp-detalhe-titulo' } },
     h('div', { className: 'modal-header' },
-      h('h3', { attrs: { id: 'amp-detalhe-titulo' } }, 'Líquido detalhado · ' + sku),
+      h('h3', { attrs: { id: 'amp-detalhe-titulo' } }, 'Líquido detalhado · ' + (it.titulo || sku)),
       h('button', { type: 'button', className: 'modal-close-btn', attrs: { 'aria-label': 'Fechar' }, on: { click: fechar } }, '×')),
     h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' } },
       'Preço e taxas são médias reais por unidade vendida nos últimos 30 dias (Finances API).'),
