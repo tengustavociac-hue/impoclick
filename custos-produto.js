@@ -62,6 +62,16 @@ async function apiFetch(path, timeoutMs, opts) {
   return await api(path, timeoutMs, opts);
 }
 
+// Igual a apiFetch, mas devolve { error: '...' } em vez de null quando a
+// chamada falha — usado nos passos do Tiny, onde mostrar o motivo real (token
+// inválido, Tiny fora do ar, etc.) é melhor do que um aviso genérico.
+/** @param {string} path @param {number} [timeoutMs] @param {{method?: string, body?: string}} [opts] */
+async function apiFetchComErro(path, timeoutMs, opts) {
+  const api = /** @type {any} */ (window).mlApiFetchComErro;
+  if (typeof api !== 'function') return { error: 'Recurso indisponível — atualize a página.' };
+  return await api(path, timeoutMs, opts);
+}
+
 /** @param {string | null | undefined} s */
 function normalizarSku(s) {
   if (!s) return null;
@@ -195,7 +205,7 @@ async function conectarTiny(token) {
   estado.tiny.conectando = true;
   estado.tiny.erro = null;
   desenhar();
-  const resp = await apiFetch('/api/ml-status?provider=custos-sku&action=tiny-conectar', 10000, {
+  const resp = await apiFetchComErro('/api/ml-status?provider=custos-sku&action=tiny-conectar', 10000, {
     method: 'POST', body: JSON.stringify({ token: limpo }),
   });
   estado.tiny.conectando = false;
@@ -246,8 +256,8 @@ async function importarCustoTiny() {
   try {
     do {
       const qs = new URLSearchParams({ skus: semCusto.join(','), offset: String(offset) });
-      const r = await apiFetch(`/api/ml-status?provider=custos-sku&action=tiny-custo&${qs.toString()}`, 45000);
-      if (!r) { estado.tiny.erro = 'Não foi possível falar com o Tiny agora. Tente de novo em instantes.'; break; }
+      const r = await apiFetchComErro(`/api/ml-status?provider=custos-sku&action=tiny-custo&${qs.toString()}`, 45000);
+      if (!r || r.error) { estado.tiny.erro = (r && r.error) || 'Não foi possível falar com o Tiny agora. Tente de novo em instantes.'; break; }
       if (!r.conectado) { estado.tiny.erro = 'Conexão com o Tiny perdida — reconecte o token.'; estado.tiny.conectado = false; break; }
       for (const res of (r.resultados || [])) {
         const sku = normalizarSku(res.sku);
@@ -257,6 +267,12 @@ async function importarCustoTiny() {
       offset = r.proximoOffset;
       desenhar();
     } while (offset != null);
+    // Terminou sem erro e sem achar nada: provavelmente nenhum SKU bateu com
+    // o código cadastrado no Tiny (ou o custo lá está em branco) — sem isso o
+    // botão volta ao normal sem dar nenhum sinal de que rodou.
+    if (!estado.tiny.erro && estado.tiny.atualizados === 0) {
+      estado.tiny.erro = 'Nenhum custo foi encontrado no Tiny para os SKUs buscados — confira se o código do produto lá é igual ao SKU do marketplace.';
+    }
   } finally {
     estado.tiny.importando = false;
     desenhar();

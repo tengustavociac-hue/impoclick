@@ -8178,6 +8178,44 @@ async function mlApiFetch(path, timeoutMs, opts) {
     }
 }
 
+// Variante de mlApiFetch que devolve a mensagem de erro real do servidor em
+// vez de sumir com ela — mlApiFetch vira `null` em qualquer resposta não-ok,
+// então uma tela que precise mostrar O MOTIVO da falha (ex.: por que o Tiny
+// recusou a chamada) fica sem nada pra exibir. Mesmo contrato de autenticação
+// e timeout do mlApiFetch; só muda o que acontece quando `!resp.ok`.
+async function mlApiFetchComErro(path, timeoutMs, opts) {
+    if (!state.currentUser) return { error: 'Sessão expirada — atualize a página e entre de novo.' };
+    try {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), timeoutMs || 6000);
+        const resp = await fetch(path, {
+            method: (opts && opts.method) || 'GET',
+            headers: {
+                'user-token': state.currentUser.id,
+                'Authorization': `Bearer ${state.currentUser.access_token}`,
+                ...((opts && opts.body) ? { 'Content-Type': 'application/json' } : {}),
+            },
+            body: opts && opts.body,
+            cache: 'no-store',
+            signal: controller.signal
+        });
+        clearTimeout(timeout);
+        if (resp.status === 402) {
+            state.currentUser.is_pro = false;
+            state.currentUser.is_subscribed = false;
+            state.currentUser.isSubscribed = false;
+            updateUI();
+            return { error: 'Plano vencido.' };
+        }
+        let data = null;
+        try { data = await resp.json(); } catch (e) { /* corpo vazio ou não é JSON */ }
+        if (!resp.ok) return { error: (data && data.error) || `O servidor respondeu com erro ${resp.status}.` };
+        return data;
+    } catch (err) {
+        return { error: err.name === 'AbortError' ? 'A chamada demorou demais e foi cancelada.' : 'Erro de rede ao falar com o servidor.' };
+    }
+}
+
 // Referência de tarifas de venda por categoria no Mercado Livre (Brasil) — usada apenas
 // como fallback quando o servidor local (acima) não está disponível.
 const ML_CATEGORY_FEES = [
