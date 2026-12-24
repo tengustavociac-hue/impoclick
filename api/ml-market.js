@@ -1258,6 +1258,11 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado, opcoes) {
     const paginasMax = (opcoes && opcoes.paginasMax) || RESUMO_PEDIDOS_PAGINAS;
     const orcamentoMs = (opcoes && opcoes.orcamentoMs) || RESUMO_PEDIDOS_ORCAMENTO_MS;
     const porDia = new Map();
+    // Pedidos por dia (não por item: um pedido com vários itens conta uma vez
+    // só) — junto com o porDia de cada item (abaixo), é o que deixa o cache de
+    // 90 dias ser fatiado em qualquer período menor sem nova chamada ao ML.
+    // Ver fatiarResumoCache.
+    const porDiaPedidos = new Map();
     const porItem = new Map();
     const porDiaSemana = [0, 0, 0, 0, 0, 0, 0];
     const porHora = Array.from({ length: 24 }, () => 0);
@@ -1291,6 +1296,7 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado, opcoes) {
         for (const p of dados.results || []) {
             pedidos += 1;
             const dia = diaBrasilia(p.date_created);
+            if (detalhado) porDiaPedidos.set(dia, (porDiaPedidos.get(dia) || 0) + 1);
             const itensDoPedido = p.order_items || [];
 
             if (detalhado && itensDoPedido.length === 1 && numeroMl(itensDoPedido[0].quantity) > 1) {
@@ -1323,11 +1329,20 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado, opcoes) {
                 porDia.set(dia, (porDia.get(dia) || 0) + valor);
                 const id = l.item && l.item.id;
                 if (!id) continue;
-                const linha = porItem.get(id) || { id, titulo: (l.item && l.item.title) || id, unidades: 0, receita: 0, tarifa: 0, envios: [] };
+                const linha = porItem.get(id) || { id, titulo: (l.item && l.item.title) || id, unidades: 0, receita: 0, tarifa: 0, envios: [], porDia: {} };
                 linha.unidades += qtd;
                 linha.receita += valor;
+                // Bucket por dia DESTE item — objeto plano (não Map), porque
+                // isto precisa sobreviver a um JSON.stringify quando vai pro
+                // cache do cron (ml_resumo_cache.resumo é jsonb). A tarifa
+                // deste bucket é somada abaixo, junto com a correção por
+                // unidade/por linha (linhasDeTaxa) — não dá pra saber a tarifa
+                // por dia antes de saber qual das duas leituras vale.
+                const bucketDia = linha.porDia[dia] || (linha.porDia[dia] = { unidades: 0, receita: 0, tarifa: 0 });
+                bucketDia.unidades += qtd;
+                bucketDia.receita += valor;
                 porItem.set(id, linha);
-                linhasDeTaxa.push({ id, qtd, taxa: numeroMl(l.sale_fee) });
+                linhasDeTaxa.push({ id, qtd, taxa: numeroMl(l.sale_fee), dia });
                 // Frete: só de compra avulsa. Carrinho (pack_id) divide o custo
                 // do envio entre vários anúncios, de um jeito que o pedido não mostra.
                 const envio = p.shipping && p.shipping.id;
@@ -1346,12 +1361,16 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado, opcoes) {
     const taxaEhPorLinha = votosPorLinha > votosPorUnidade;
     for (const l of linhasDeTaxa) {
         const linha = porItem.get(l.id);
-        if (linha) linha.tarifa += taxaEhPorLinha ? l.taxa : l.taxa * l.qtd;
+        if (!linha) continue;
+        const valorTaxa = taxaEhPorLinha ? l.taxa : l.taxa * l.qtd;
+        linha.tarifa += valorTaxa;
+        const bucketDia = linha.porDia[l.dia];
+        if (bucketDia) bucketDia.tarifa += valorTaxa;
     }
 
     const recorrentes = [...compradores.values()].filter((n) => n > 1).length;
     return {
-        receita, unidades, pedidos, parcial, porDia, porItem, porDiaSemana, porHora,
+        receita, unidades, pedidos, parcial, porDia, porDiaPedidos, porItem, porDiaSemana, porHora,
         clientes: { total: compradores.size, recorrentes },
     };
 }
@@ -1637,9 +1656,66 @@ async function handleResumo(req, res, userId) {
 }
 
 /**
+ * Recorta o resumo de 90 dias (todo pedido + todo anúncio, com bucket por dia
+ * de cada um — ver pedidosDoPeriodo/iniciarResumoCron) pros últimos N dias,
+ * sem precisar reler o Mercado Livre: cada item já carrega unidades/receita/
+ * tarifa POR DIA, então um período menor é só somar os dias que interessam.
+ * diasSolicitados >= ao período do cache devolve o cache como está.
+ */
+function fatiarResumoCache(resumoCompleto, diasSolicitados) {
+    if (diasSolicitados >= resumoCompleto.periodo.dias) return resumoCompleto;
+
+    const ate = resumoCompleto.periodo.ate;
+    const de = somarDiasIso(ate, -(diasSolicitados - 1));
+    const dentroDoPeriodo = (dia) => dia >= de && dia <= ate;
+
+    const porDiaPedidos = resumoCompleto.vendas.porDiaPedidos || {};
+    const pedidos = Object.entries(porDiaPedidos)
+        .reduce((soma, [dia, n]) => soma + (dentroDoPeriodo(dia) ? n : 0), 0);
+
+    const topItens = [];
+    let receita = 0;
+    let unidades = 0;
+    for (const item of resumoCompleto.vendas.topItens) {
+        let itUnidades = 0;
+        let itReceita = 0;
+        let itTarifa = 0;
+        for (const [dia, b] of Object.entries(item.porDia || {})) {
+            if (!dentroDoPeriodo(dia)) continue;
+            itUnidades += b.unidades;
+            itReceita += b.receita;
+            itTarifa += b.tarifa;
+        }
+        if (itUnidades <= 0) continue; // sem venda neste período menor — não aparece
+        receita += itReceita;
+        unidades += itUnidades;
+        topItens.push({
+            ...item,
+            unidades: itUnidades,
+            receita: itReceita,
+            precoMedio: itReceita / itUnidades,
+            comissaoUn: itTarifa / itUnidades,
+        });
+    }
+    topItens.sort((a, b) => b.receita - a.receita);
+
+    return {
+        ...resumoCompleto,
+        periodo: { de, ate, dias: diasSolicitados },
+        vendas: {
+            ...resumoCompleto.vendas,
+            receita, unidades, pedidos,
+            ticket: pedidos > 0 ? receita / pedidos : null,
+            topItens,
+        },
+    };
+}
+
+/**
  * Lê o cache do resumo de 90 dias pré-calculado pelo cron (ver
- * handleResumoCron). A tela usa isto no lugar de action=resumo quando
- * dias=90 — o painel de hoje (ml-painel.js) só lê versao/periodo e
+ * handleResumoCron). A tela usa isto no lugar de action=resumo pra
+ * QUALQUER período (não só 90 dias — ver fatiarResumoCache) — o painel de
+ * hoje (ml-painel.js) só lê versao/periodo e
  * vendas.{topItens,unidades,pedidos,parcial}, então é só isso que o cron
  * calcula; não precisa repetir conta/comparação/estoque/etc. da tela síncrona.
  */
@@ -1653,8 +1729,9 @@ async function handleResumoCache(req, res, userId) {
     if (!data || !data.resumo) {
         return res.json({ pronto: false, calculando: !!(data && data.fase), erro: (data && data.erro) || null });
     }
+    const diasPedidos = Math.min(90, Math.max(7, numeroMl(req.query.dias) || data.resumo.periodo.dias));
     res.json({
-        pronto: true, resumo: data.resumo, resumoEm: data.resumo_em,
+        pronto: true, resumo: fatiarResumoCache(data.resumo, diasPedidos), resumoEm: data.resumo_em,
         calculando: !!data.fase, erro: data.erro || null,
     });
 }
@@ -1692,6 +1769,9 @@ async function iniciarResumoCron(userId) {
             ticket: vendas.pedidos > 0 ? vendas.receita / vendas.pedidos : null,
             topItens: [],
             parcial: vendas.parcial,
+            // Pedidos por dia, pra fatiarResumoCache saber quantos pedidos
+            // tinha dentro de um período menor sem reler o Mercado Livre.
+            porDiaPedidos: Object.fromEntries(vendas.porDiaPedidos),
         },
         // A tela usa isto pra trocar a legenda "só os 10 que mais venderam"
         // por "todos os anúncios que venderam" — só o cron devolve a lista inteira.

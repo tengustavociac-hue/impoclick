@@ -6,15 +6,16 @@
  * tarefas e sem reputação (removidos a pedido do usuário, que achou a versão
  * anterior poluída).
  *
- * Os números da conta vêm de /api/ml-market?action=resumo (pedidos pagos do
- * período, preço/comissão/frete reais por anúncio) — exceto em 90 dias, que
- * usa action=resumo-cache: lê todos os pedidos e todo anúncio que vendeu, não
- * só os 10 que mais venderam, mas isso não cabe num único request de 60s,
- * então é pré-calculado por um cron (handleResumoCron em api/ml-market.js) e
- * fica pronto nessa tabela quando a tela pede. O gasto com Ads vem do
- * mesmo cache que o painel de Patrocinados usa (ml-reviews.js?resource=ads-
- * painel) — período PRÓPRIO, pode não bater com o período de vendas
- * escolhido aqui; por isso o card de Ads mostra o período real dele.
+ * Os números da conta vêm de /api/ml-market?action=resumo-cache&dias=N: um
+ * cron pré-calcula em segundo plano os 90 dias completos (todo pedido e todo
+ * anúncio que vendeu, não só os 10 que mais venderam — não cabe num único
+ * request de 60s, ver handleResumoCron em api/ml-market.js) com um bucket por
+ * dia de cada item; qualquer período de 7 a 90 dias é um recorte instantâneo
+ * desse cache (fatiarResumoCache), sem nova busca ao Mercado Livre — trocar
+ * de período não demora. O gasto com Ads vem do mesmo cache que o painel de
+ * Patrocinados usa (ml-reviews.js?resource=ads-painel) — período PRÓPRIO,
+ * pode não bater com o período de vendas escolhido aqui; por isso o card de
+ * Ads mostra o período real dele.
  */
 import {
   Card, Button, Input, Select, Badge, Alert, EmptyState, DataTable, h,
@@ -122,52 +123,29 @@ async function buscar() {
   estado.erro = null;
   desenhar();
 
-  // 90 dias não cabe num único request de 60s (todos os pedidos do período +
-  // preço/comissão/frete de TODO anúncio que vendeu, não só os 10 que mais
-  // venderam) — um cron pré-calcula isso aos poucos e guarda pronto; aqui só
-  // se lê o que já estiver pronto. Ver handleResumoCache/handleResumoCron em
-  // api/ml-market.js.
-  if (dias === 90) {
-    const cache = await chamar('/api/ml-market?action=resumo-cache', 15000);
-    estado.carregando = false;
-    if (dias !== estado.dias) { buscar(); return; }
-    if (!cache) {
-      estado.erro = 'Não foi possível falar com o Mercado Livre agora. Tente atualizar em instantes.';
-      desenhar();
-      return;
-    }
-    if (!cache.pronto) {
-      estado.calculandoEmSegundoPlano = true;
-      estado.erro = cache.erro || null;
-      desenhar();
-      return;
-    }
-    estado.calculandoEmSegundoPlano = false;
-    estado.resumo = cache.resumo;
-    estado.em = cache.resumoEm ? Date.parse(cache.resumoEm) : Date.now();
-    try { localStorage.setItem(CACHE + '-' + dias, JSON.stringify({ em: estado.em, resumo: cache.resumo })); } catch { /* sem armazenamento */ }
-    desenhar();
-    return;
-  }
-
-  // Até 60 s: o resumo lê pedidos de dois períodos, o preço, a comissão e o
-  // frete reais de cada anúncio.
-  const resumo = await chamar('/api/ml-market?action=resumo&dias=' + dias, 60000);
+  // Qualquer período (7 a 90 dias) é um recorte do mesmo cache de 90 dias,
+  // pré-calculado em segundo plano por um cron (ver handleResumoCache/
+  // handleResumoCron/fatiarResumoCache em api/ml-market.js) — nenhum período
+  // busca ao vivo no Mercado Livre, então nunca passa perto do limite de 60s
+  // e trocar de período é instantâneo assim que o cache tiver rodado uma vez.
+  const cache = await chamar('/api/ml-market?action=resumo-cache&dias=' + dias, 15000);
   estado.carregando = false;
-
-  // O vendedor trocou o período no meio da busca: o que chegou é de outro.
-  if (dias !== estado.dias) {
-    buscar();
-    return;
-  }
-  if (!resumo) {
+  if (dias !== estado.dias) { buscar(); return; }
+  if (!cache) {
     estado.erro = 'Não foi possível falar com o Mercado Livre agora. Tente atualizar em instantes.';
     desenhar();
     return;
   }
-  estado.resumo = resumo;
-  estado.em = Date.now();
-  try { localStorage.setItem(CACHE + '-' + dias, JSON.stringify({ em: estado.em, resumo })); } catch { /* sem armazenamento */ }
+  if (!cache.pronto) {
+    estado.calculandoEmSegundoPlano = true;
+    estado.erro = cache.erro || null;
+    desenhar();
+    return;
+  }
+  estado.calculandoEmSegundoPlano = false;
+  estado.resumo = cache.resumo;
+  estado.em = cache.resumoEm ? Date.parse(cache.resumoEm) : Date.now();
+  try { localStorage.setItem(CACHE + '-' + dias, JSON.stringify({ em: estado.em, resumo: cache.resumo })); } catch { /* sem armazenamento */ }
   desenhar();
 }
 
@@ -784,7 +762,7 @@ function tela() {
         h('span', { className: 'mlp-girando', attrs: { 'aria-hidden': 'true' } }),
         h('div', {},
           h('div', { className: 'mlp-tarefa' }, 'Calculando os 90 dias completos em segundo plano…'),
-          h('p', { className: 'mlp-texto' }, 'Isso roda sozinho a cada 15 minutos e cobre todos os pedidos e anúncios do período, sem o teto da busca rápida. Volte em alguns minutos e clique em Atualizar.'))),
+          h('p', { className: 'mlp-texto' }, 'Isso roda sozinho a cada 15 minutos e cobre todos os pedidos e anúncios dos últimos 90 dias — qualquer período (7 a 90 dias) sai desse mesmo cálculo. Volte em alguns minutos e clique em Atualizar.'))),
       Button({ variant: 'outline', iconLeft: 'refresh', children: 'Atualizar', on: { click: () => { buscar(); } } }),
     ] }));
   }
@@ -806,7 +784,7 @@ function tela() {
     estado.erro ? Alert({ tone: 'warning', title: 'Mostrando os últimos dados carregados', children: estado.erro }) : null,
     (!estado.erro && estado.calculandoEmSegundoPlano)
       ? Alert({ tone: 'info', title: 'Atualizando em segundo plano',
-        children: 'Mostrando o último cálculo completo dos 90 dias. Um novo está sendo calculado agora; clique em Atualizar daqui a pouco pra ver o mais recente.' })
+        children: 'Mostrando o último cálculo completo dos últimos 90 dias (de onde vem o recorte de ' + estado.dias + ' dias). Um novo está sendo calculado agora; clique em Atualizar daqui a pouco pra ver o mais recente.' })
       : null,
     r.vendas.parcial
       ? Alert({ tone: 'info', title: 'Muitos pedidos no período',
