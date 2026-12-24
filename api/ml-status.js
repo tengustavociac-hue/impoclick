@@ -385,7 +385,7 @@ function somarDiasIso(dia, n) {
 async function lerMargemCache(userId, plataforma) {
     const { data, error } = await supabaseAdmin
         .from('margem_cache')
-        .select('resumo, resumo_em, fase, erro')
+        .select('resumo, resumo_em, fase, progresso, erro')
         .eq('user_id', userId)
         .eq('plataforma', plataforma)
         .maybeSingle();
