@@ -808,8 +808,16 @@ function rotuloJanelaMargem() {
 // margem ainda foi calculada com uma janela diferente (CSV de Ads trocado
 // depois da última vez que "Calcular margem" rodou) — nesse caso o rateio de
 // Ads por unidade mistura dois períodos e fica inflado ou subestimado.
+//
+// Com um período ESCOLHIDO À MÃO no seletor (diasEscolhidos), o descompasso
+// deixa de ser acidente: o relatório de Ads da Amazon só vem em blocos fixos
+// (7/30/90 dias) e o usuário pode legitimamente querer ver, por exemplo, o
+// líquido de 7 dias usando o relatório de 90 que já tem carregado. contaMargemItem
+// já escala o gasto proporcionalmente nesse caso (fatorJanela) — alarmar aqui
+// seria avisar de algo que a própria conta já compensa.
 /** @returns {boolean} */
 function margemForaDeSincroniaComAds() {
+  if (estado.margem.diasEscolhidos != null) return false;
   return estado.ads.produtos.length > 0 && Math.abs(diasPeriodoAds() - estado.margem.diasJanelaUsada) > 1;
 }
 

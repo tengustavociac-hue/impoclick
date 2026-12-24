@@ -492,6 +492,19 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
         }, 500);
     }
+    // F5 em qualquer outra aba (Amazon, Shopee, Mercado Livre, Configurações,
+    // etc.): restaura pelo hash que switchView grava a cada troca de aba, em
+    // vez de sempre cair na home. Os 4 casos acima (com sub-aba própria) já
+    // trataram seu prefixo, então só sobra o resto.
+    const SEM_RESTAURO_GENERICO = ['#view-reviews', '#view-ads', '#view-catalog', '#view-promotions'];
+    if (window.location.hash.indexOf('#view-') === 0
+        && !SEM_RESTAURO_GENERICO.some((p) => window.location.hash.indexOf(p) === 0)) {
+        const viewId = window.location.hash.slice(1);
+        setTimeout(() => {
+            const btn = document.querySelector(`[data-view="${viewId}"]`);
+            if (btn) btn.click();
+        }, 500);
+    }
     initAuthArt();
     await checkAuthSession();
 
@@ -7361,6 +7374,16 @@ function initDashboardNavigation() {
 
     // View switching click handler
     const switchView = (targetViewId) => {
+        // Grava a aba atual no endereço, senão um F5 sempre volta pra home:
+        // nada mais lia/escrevia a URL fora dos casos especiais de link direto
+        // abaixo. startsWith (não ===) preserva uma sub-aba já presente no
+        // hash (ex.: "#view-catalog/winning", escrita pelo link direto) —
+        // sem isso, o clique do botão principal que o próprio link direto
+        // dispara apagaria a sub-aba antes dela ser aplicada.
+        if (!window.location.hash.startsWith('#' + targetViewId)) {
+            history.replaceState(null, '', '#' + targetViewId);
+        }
+
         // Hide all views
         document.querySelectorAll('.view-panel').forEach(panel => {
             panel.classList.add('hidden');

@@ -357,8 +357,8 @@ function avisoCarregandoMl() {
 }
 
 // Select, não SegmentedControl: 5 opções passa do teto de 4 do componente
-// (ver design-system/components/forms/SegmentedControl.js). Mesmo seletor do
-// topo da página, duplicado no canto do card de visão geral — pedido do usuário.
+// (ver design-system/components/forms/SegmentedControl.js). Só no canto do
+// card de visão geral — não duplicar lá em cima, no cabeçalho da página.
 function seletorPeriodoMl() {
   return Select({
     options: PERIODOS.map((d) => ({ value: String(d), label: d + ' dias' })),
@@ -775,7 +775,6 @@ function tela() {
           + (atualizado ? ' · dados das ' + atualizado : '')
         : 'Quanto sobra líquido por anúncio, depois de comissão, frete, imposto, custo e Ads.')),
     h('div', { className: 'mlp-acoes' },
-      seletorPeriodoMl(),
       Button({ variant: 'outline', iconLeft: 'refresh', children: estado.carregando ? 'Atualizando…' : 'Atualizar',
         disabled: estado.carregando, on: { click: () => { buscar(); } } })));
 
