@@ -17,7 +17,11 @@
  * Produtos/catálogo da Amazon (fora de anúncios) ficam de fora por enquanto —
  * a SP-API exige um fluxo assíncrono de relatório pra listar anúncios.
  */
-import { Card, Button, Alert, EmptyState, DataTable, Input, h } from './design-system/components/index.js';
+import { Card, Button, Alert, EmptyState, DataTable, Input, Select, Badge, h } from './design-system/components/index.js';
+
+// 5 opções (7/15/30/60/90) — Select, não SegmentedControl, que é só até 4
+// opções (ver design-system/components/forms/SegmentedControl.js).
+const PERIODOS_MARGEM = [7, 15, 30, 60, 90];
 
 /**
  * @typedef {{ asin: string, sku: string | null, campaign_id: string, campaign_name: string | null,
@@ -89,6 +93,11 @@ export const estado = {
     // busca foi (re)iniciada — pedido do usuário pra não ratear gasto de Ads
     // de N dias por unidades de uma janela diferente (ver buscarMargem).
     diasJanelaUsada: 30,
+    // Período escolhido À MÃO no seletor da tela (7/15/30/60/90) — sobrepõe o
+    // ajuste automático pela janela do relatório de Ads (diasPeriodoAds) até
+    // o usuário escolher outro. null = segue o automático de sempre.
+    /** @type {number | null} */
+    diasEscolhidos: null,
     // Quantas vezes buscarMargem() já se rechamou sozinho (ver RODADAS_AUTO_MAX).
     rodadasAuto: 0,
     /** @type {string | null} */
@@ -505,6 +514,13 @@ const RODADAS_AUTO_MAX = 12;
 // "Continuar carregando pedidos", só aparece se passar do teto de rodadas
 // automáticas) retoma de estado.margem.nextToken, sem perder o que as
 // páginas anteriores somaram.
+/** @param {number} dias */
+function trocarPeriodoMargem(dias) {
+  if (dias === (estado.margem.diasEscolhidos ?? estado.margem.diasJanelaUsada)) return;
+  estado.margem.diasEscolhidos = dias;
+  buscarMargem(true);
+}
+
 /** @param {boolean} [reiniciar] */
 async function buscarMargem(reiniciar) {
   if (!estado.custosCarregados) await buscarCustos();
@@ -515,12 +531,15 @@ async function buscarMargem(reiniciar) {
     estado.margem.pedidosAnalisados = 0;
     estado.margem.pedidosComErro = 0;
     estado.margem.rodadasAuto = 0;
-    // Pedido do usuário: se já tem um relatório de Ads carregado cobrindo
-    // mais que 30 dias, busca pedidos/unidades na MESMA janela, em vez de
-    // sempre travar em 30 dias — ratear gasto de 90 dias por unidades de só
-    // 30 dias infla o custo por unidade quando as vendas recentes caem (ex.:
-    // produto fica sem estoque). Ver diasPeriodoAds() e contaMargemItem().
-    estado.margem.diasJanelaUsada = estado.ads.produtos.length ? diasPeriodoAds() : 30;
+    // Com um período escolhido à mão no seletor, ele manda — senão, mesmo
+    // pedido de sempre: se já tem um relatório de Ads carregado cobrindo mais
+    // que 30 dias, busca pedidos/unidades na MESMA janela, em vez de sempre
+    // travar em 30 dias — ratear gasto de 90 dias por unidades de só 30 dias
+    // infla o custo por unidade quando as vendas recentes caem (ex.: produto
+    // fica sem estoque). Ver diasPeriodoAds() e contaMargemItem().
+    estado.margem.diasJanelaUsada = estado.margem.diasEscolhidos != null
+      ? estado.margem.diasEscolhidos
+      : (estado.ads.produtos.length ? diasPeriodoAds() : 30);
   }
   estado.margem.carregando = true;
   estado.margem.erro = null;
@@ -887,25 +906,46 @@ function cartaoNumero(rotulo, valor, cor, nota) {
   ] });
 }
 
+// Pílula "carregando" em cima dos cardzinhos, igual ao painel do ML — avisa
+// sem precisar olhar o estado do botão "Calcular margem" lá embaixo.
+function avisoCarregandoAmazon() {
+  return estado.margem.carregando ? Badge({ tone: 'accent', icon: 'refresh', children: 'Ainda estamos carregando…' }) : null;
+}
+
+function seletorPeriodoAmazon() {
+  const atual = estado.margem.diasEscolhidos ?? estado.margem.diasJanelaUsada;
+  return Select({
+    options: PERIODOS_MARGEM.map((d) => ({ value: String(d), label: d + ' dias' })),
+    value: String(atual),
+    on: { change: (e) => trocarPeriodoMargem(Number(/** @type {HTMLSelectElement} */ (e.target).value)) },
+  });
+}
+
+function acaoVisaoGeralAmazon() {
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: '0.5rem' } },
+    avisoCarregandoAmazon(), seletorPeriodoAmazon());
+}
+
 // Card de topo: resumo em 3 números + lista ordenada (pior primeiro) com
 // barra colorida por produto — a resposta visual pra "estou perdendo
 // dinheiro?" sem precisar ler a tabela detalhada linha por linha.
 function blocoVisaoLiquida() {
   const m = estado.margem;
   if (m.erro) {
-    return Card({ eyebrow: 'Amazon · visão geral', children: h('div', {},
+    return Card({ eyebrow: 'Amazon · visão geral', action: acaoVisaoGeralAmazon(), children: h('div', {},
       Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
       Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })) });
   }
   // Com buscarMargem() disparado sozinho ao abrir a aba (ver abrir()), essa
   // tela de espera só aparece de fato no primeiro segundo ou dois de uso.
   if (!m.carregouUmaVez || (m.carregando && !m.itens.length)) {
-    return Card({ eyebrow: 'Amazon · visão geral', children: h('p', { style: { color: 'var(--text-muted)' } }, `Calculando vendas e líquido dos ${rotuloJanelaMargem()}…`) });
+    return Card({ eyebrow: 'Amazon · visão geral', action: acaoVisaoGeralAmazon(), children: h('p', { style: { color: 'var(--text-muted)' } }, `Calculando vendas e líquido dos ${rotuloJanelaMargem()}…`) });
   }
   if (!m.itens.length) {
     return Card({
       eyebrow: 'Amazon · visão geral',
       title: 'Quanto está sobrando líquido',
+      action: acaoVisaoGeralAmazon(),
       children: EmptyState({ icon: 'calculate', title: `Nenhuma venda com SKU nos ${rotuloJanelaMargem()}`, children: 'Sem vendas recentes não há preço nem taxa real pra calcular.' }),
     });
   }
@@ -915,6 +955,7 @@ function blocoVisaoLiquida() {
     return Card({
       eyebrow: 'Amazon · visão geral',
       title: 'Quanto está sobrando líquido',
+      action: acaoVisaoGeralAmazon(),
       children: EmptyState({
         icon: 'calculate',
         title: 'Cadastre o custo dos produtos',
@@ -959,6 +1000,7 @@ function blocoVisaoLiquida() {
   return Card({
     eyebrow: 'Amazon · visão geral',
     title: `Quanto está sobrando líquido (${rotuloJanelaMargem()})`,
+    action: acaoVisaoGeralAmazon(),
     children: [
       desalinhado && Alert({
         tone: 'warning',

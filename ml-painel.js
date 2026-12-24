@@ -17,7 +17,7 @@
  * escolhido aqui; por isso o card de Ads mostra o período real dele.
  */
 import {
-  Card, Button, Input, SegmentedControl, Alert, EmptyState, DataTable, h,
+  Card, Button, Input, Select, Badge, Alert, EmptyState, DataTable, h,
 } from './design-system/components/index.js';
 // A conta de margem pós-ads é a mesma do painel de Patrocinados — importada
 // em vez de duplicada, porque os dois são módulo ES.
@@ -49,7 +49,7 @@ const VERSAO = 3;
 // 30 minutos: é um painel de acompanhamento, não tempo real, e cada carga faz
 // várias consultas ao Mercado Livre.
 const CACHE_MINUTOS = 30;
-const PERIODOS = [7, 30, 60, 90];
+const PERIODOS = [7, 15, 30, 60, 90];
 
 // Mesmo cache de 6h que o painel de Patrocinados mantém — só se LÊ aqui; se
 // não existir ainda, buscarPainelAdsSeNecessario() pede uma vez.
@@ -347,6 +347,31 @@ function abrirCadastroCusto() {
   });
 }
 
+// Pílula "carregando" — pedido do usuário pra aparecer em cima dos cardzinhos
+// da visão geral, não só no aviso lá no topo da página (que rola pra fora da
+// vista quando a tabela é longa).
+function avisoCarregandoMl() {
+  if (estado.carregando) return Badge({ tone: 'accent', icon: 'refresh', children: 'Atualizando…' });
+  if (estado.calculandoEmSegundoPlano) return Badge({ tone: 'accent', icon: 'refresh', children: 'Ainda estamos carregando…' });
+  return null;
+}
+
+// Select, não SegmentedControl: 5 opções passa do teto de 4 do componente
+// (ver design-system/components/forms/SegmentedControl.js). Mesmo seletor do
+// topo da página, duplicado no canto do card de visão geral — pedido do usuário.
+function seletorPeriodoMl() {
+  return Select({
+    options: PERIODOS.map((d) => ({ value: String(d), label: d + ' dias' })),
+    value: String(estado.dias),
+    on: { change: (e) => trocarPeriodo(Number(/** @type {HTMLSelectElement} */ (e.target).value)) },
+  });
+}
+
+function acaoVisaoGeralMl() {
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: '0.5rem' } },
+    avisoCarregandoMl(), seletorPeriodoMl());
+}
+
 // Card de topo: resumo em números + lista ordenada (pior primeiro) com barra
 // colorida por anúncio — mesma resposta visual que o painel da Amazon dá para
 // "estou perdendo dinheiro?".
@@ -356,6 +381,7 @@ function blocoVisaoLiquidaMl(r) {
     return Card({
       eyebrow: 'Mercado Livre · visão geral',
       title: 'Quanto está sobrando líquido',
+      action: acaoVisaoGeralMl(),
       children: EmptyState({ icon: 'calculate', title: 'Nenhuma venda no período', children: 'Sem vendas não há preço nem comissão real para calcular.' }),
     });
   }
@@ -365,6 +391,7 @@ function blocoVisaoLiquidaMl(r) {
     return Card({
       eyebrow: 'Mercado Livre · visão geral',
       title: 'Quanto está sobrando líquido',
+      action: acaoVisaoGeralMl(),
       children: EmptyState({
         icon: 'calculate',
         title: 'Cadastre o custo dos produtos',
@@ -403,6 +430,7 @@ function blocoVisaoLiquidaMl(r) {
   return Card({
     eyebrow: 'Mercado Livre · visão geral',
     title: `Quanto está sobrando líquido (${r.periodo.dias} dias)`,
+    action: acaoVisaoGeralMl(),
     children: [
       h('div', { className: 'amp-numeros' },
         cartaoNumero('Vendas', String(res.vendasTotais)),
@@ -747,11 +775,7 @@ function tela() {
           + (atualizado ? ' · dados das ' + atualizado : '')
         : 'Quanto sobra líquido por anúncio, depois de comissão, frete, imposto, custo e Ads.')),
     h('div', { className: 'mlp-acoes' },
-      SegmentedControl({
-        options: PERIODOS.map((d) => ({ value: String(d), label: d + ' dias' })),
-        value: String(estado.dias),
-        onChange: (v) => trocarPeriodo(Number(v)),
-      }),
+      seletorPeriodoMl(),
       Button({ variant: 'outline', iconLeft: 'refresh', children: estado.carregando ? 'Atualizando…' : 'Atualizar',
         disabled: estado.carregando, on: { click: () => { buscar(); } } })));
 

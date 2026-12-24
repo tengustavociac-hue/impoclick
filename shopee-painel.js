@@ -8,7 +8,11 @@
  * Conexão (OAuth) fica em Configurações → Integrações, não aqui — ver
  * api/_shopee-helper.js e a memória do projeto.
  */
-import { Card, Button, Alert, EmptyState, DataTable, Input, h } from './design-system/components/index.js';
+import { Card, Button, Alert, EmptyState, DataTable, Input, Select, Badge, h } from './design-system/components/index.js';
+
+// 5 opções (7/15/30/60/90) — Select, não SegmentedControl, que é só até 4
+// opções (ver design-system/components/forms/SegmentedControl.js).
+const PERIODOS_MARGEM_SHOPEE = [7, 15, 30, 60, 90];
 
 /**
  * @typedef {{ id: string, nome: string | null, sku: string | null, unidades: number, pedidos: number,
@@ -27,6 +31,9 @@ export const estado = {
   margem: {
     carregando: false,
     carregouUmaVez: false,
+    // Período escolhido no seletor da tela (7/15/30/60/90) — pedido do
+    // usuário, no mesmo molde do painel do Mercado Livre e da Amazon.
+    dias: 30,
     /** @type {string | null} */
     erro: null,
     /** @type {ItemMargemShopee[]} */
@@ -207,6 +214,13 @@ function itensMargemFiltrados() {
 // para sempre sozinha. Ao bater o teto a tela oferece o botão de continuar.
 const SHP_MARGEM_MAX_FATIAS = 12;
 
+/** @param {number} dias */
+function trocarPeriodoShopee(dias) {
+  if (dias === estado.margem.dias) return;
+  estado.margem.dias = dias;
+  buscarMargem(true);
+}
+
 /** @param {boolean} [reiniciar] */
 async function buscarMargem(reiniciar) {
   if (!estado.custosCarregados) await buscarCustos();
@@ -227,8 +241,8 @@ async function buscarMargem(reiniciar) {
   // transferiria pra ele um trabalho que a tela pode fazer.
   for (let fatia = 0; fatia < SHP_MARGEM_MAX_FATIAS; fatia += 1) {
     const qs = estado.margem.proximoAte
-      ? `&de=${estado.margem.periodoDe}&ate=${estado.margem.proximoAte}`
-      : '';
+      ? `&de=${estado.margem.periodoDe}&ate=${estado.margem.proximoAte}&dias=${estado.margem.dias}`
+      : `&dias=${estado.margem.dias}`;
     // Cada fatia é uma chamada de escrow por pedido (ver handleShopeeMargem),
     // por isso o timeout alto.
     const r = await shopeeApiFetch(`/api/ml-status?provider=shopee&action=margem${qs}`, 55000);
@@ -368,24 +382,44 @@ function linhaDetalhe(label, valor, opts = {}) {
       opts.sufixo && h('span', { className: 'shp-linha-margem' }, opts.sufixo)));
 }
 
+// Pílula "carregando" em cima dos cardzinhos, igual aos painéis do ML e da
+// Amazon — avisa sem precisar olhar o estado do botão "Continuar" lá embaixo.
+function avisoCarregandoShopee() {
+  return estado.margem.carregando ? Badge({ tone: 'accent', icon: 'refresh', children: 'Ainda estamos carregando…' }) : null;
+}
+
+function seletorPeriodoShopee() {
+  return Select({
+    options: PERIODOS_MARGEM_SHOPEE.map((d) => ({ value: String(d), label: d + ' dias' })),
+    value: String(estado.margem.dias),
+    on: { change: (e) => trocarPeriodoShopee(Number(/** @type {HTMLSelectElement} */ (e.target).value)) },
+  });
+}
+
+function acaoVisaoGeralShopee() {
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: '0.5rem' } },
+    avisoCarregandoShopee(), seletorPeriodoShopee());
+}
+
 // Card de topo: 4 números + lista ordenada (pior primeiro) com barra
 // divergente por produto — responde "estou perdendo dinheiro?" sem obrigar a
 // ler a tabela linha por linha. Mesmo desenho do painel da Amazon.
 function blocoVisaoLiquida() {
   const m = estado.margem;
   if (m.erro) {
-    return Card({ eyebrow: 'Shopee · visão geral', children: h('div', {},
+    return Card({ eyebrow: 'Shopee · visão geral', action: acaoVisaoGeralShopee(), children: h('div', {},
       Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
       Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })) });
   }
   if (!m.carregouUmaVez || (m.carregando && !m.itens.length)) {
-    return Card({ eyebrow: 'Shopee · visão geral', children: h('p', { className: 'shp-sub' }, 'Somando tarifas e gasto com anúncios dos últimos 30 dias…') });
+    return Card({ eyebrow: 'Shopee · visão geral', action: acaoVisaoGeralShopee(), children: h('p', { className: 'shp-sub' }, `Somando tarifas e gasto com anúncios dos últimos ${m.dias} dias…`) });
   }
   if (!m.itens.length) {
     return Card({
       eyebrow: 'Shopee · visão geral',
       title: 'Quanto está sobrando líquido',
-      children: EmptyState({ icon: 'calculate', title: 'Nenhuma venda nos últimos 30 dias', children: 'Sem vendas recentes não há preço nem tarifa real pra calcular.' }),
+      action: acaoVisaoGeralShopee(),
+      children: EmptyState({ icon: 'calculate', title: `Nenhuma venda nos últimos ${m.dias} dias`, children: 'Sem vendas recentes não há preço nem tarifa real pra calcular.' }),
     });
   }
 
@@ -394,6 +428,7 @@ function blocoVisaoLiquida() {
     return Card({
       eyebrow: 'Shopee · visão geral',
       title: 'Quanto está sobrando líquido',
+      action: acaoVisaoGeralShopee(),
       children: EmptyState({
         icon: 'calculate',
         title: 'Cadastre o custo dos produtos',
@@ -436,11 +471,12 @@ function blocoVisaoLiquida() {
 
   return Card({
     eyebrow: 'Shopee · visão geral',
-    title: 'Quanto está sobrando líquido (30 dias)',
+    title: `Quanto está sobrando líquido (${m.dias} dias)`,
+    action: acaoVisaoGeralShopee(),
     children: [
       h('div', { className: 'shp-numeros' },
-        cartaoNumero('Unidades (30d)', String(r.vendasTotais)),
-        cartaoNumero('Pedidos (30d)', String(m.pedidosAnalisados)),
+        cartaoNumero(`Unidades (${m.dias}d)`, String(r.vendasTotais)),
+        cartaoNumero(`Pedidos (${m.dias}d)`, String(m.pedidosAnalisados)),
         cartaoNumero('Líquido total', (r.liquidoTotal >= 0 ? '+ ' : '− ') + dinheiro(Math.abs(r.liquidoTotal), r.moeda), r.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
         cartaoNumero('No prejuízo', `${r.noPrejuizo} de ${r.linhas.length}`, r.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
       lista,
@@ -449,7 +485,7 @@ function blocoVisaoLiquida() {
         `${r.semCustoCount} produto(s) sem custo cadastrado ficaram de fora dessa conta — preencha em "Cadastrar custo por produto" abaixo.`),
       temAmostraIncompleta && h('p', { className: 'shp-nota is-alerta' },
         m.carregando
-          ? '* o gasto com anúncios entra quando a varredura dos 30 dias terminar — ratear agora, sobre unidades parciais, inflaria o custo.'
+          ? `* o gasto com anúncios entra quando a varredura dos ${m.dias} dias terminar — ratear agora, sobre unidades parciais, inflaria o custo.`
           : '* faltou carregar parte dos pedidos do período, então o gasto com anúncios ainda não entrou. Clique em "Continuar" abaixo para fechar a conta.'),
     ],
   });
@@ -478,7 +514,7 @@ function modalDetalheMargem() {
       h('h3', { attrs: { id: 'shp-detalhe-titulo' } }, 'Líquido detalhado · ' + (it.nome || it.id)),
       h('button', { className: 'modal-close-btn', attrs: { type: 'button', 'aria-label': 'Fechar' }, on: { click: fechar } }, '×')),
     h('p', { className: 'shp-modal-intro' },
-      'Preço e tarifas são médias reais por unidade vendida nos últimos 30 dias, somadas do extrato de cada pedido (escrow).'),
+      `Preço e tarifas são médias reais por unidade vendida nos últimos ${estado.margem.dias} dias, somadas do extrato de cada pedido (escrow).`),
     linhasTaxa.length > 0 && h('div', { className: 'shp-modal-bloco' },
       ...linhasTaxa,
       linhaDetalhe('Total de tarifas Shopee', dinheiro(it.taxaMediaUn, it.moeda), { forte: true, total: true })),
@@ -495,7 +531,7 @@ function modalDetalheMargem() {
     it.taxaParcial && h('p', { className: 'shp-nota is-alerta' },
       'A tarifa deste produto é a média de parte das vendas: alguns pedidos do período não tiveram o extrato lido a tempo. Recalcule para completar.'),
     temAds && h('p', { className: 'shp-nota' },
-      `Nos últimos 30 dias esse produto consumiu ${dinheiro(c.gastoAdsPeriodo, it.moeda)} em anúncios`
+      `Nos últimos ${estado.margem.dias} dias esse produto consumiu ${dinheiro(c.gastoAdsPeriodo, it.moeda)} em anúncios`
       + (it.adsGmv ? `, com ${dinheiro(it.adsGmv, it.moeda)} em vendas atribuídas` : '')
       + (it.adsCliques ? ` e ${it.adsCliques.toLocaleString('pt-BR')} clique(s)` : '') + '.'),
     it.adsRateado && h('p', { className: 'shp-nota' },
@@ -605,7 +641,7 @@ function blocoMargem() {
     corpo = EmptyState({
       icon: 'inventory_2',
       title: 'Nenhum produto com venda ou anúncio no período',
-      children: 'Quando houver vendas ou campanhas ativas nos últimos 30 dias, cada produto aparece aqui com a margem calculada.',
+      children: `Quando houver vendas ou campanhas ativas nos últimos ${m.dias} dias, cada produto aparece aqui com a margem calculada.`,
     });
   } else {
     corpo = h('div', {},
@@ -616,7 +652,7 @@ function blocoMargem() {
         children: 'A loja não liberou o módulo de Anúncios na Shopee Open Platform, então a margem abaixo ainda não desconta o custo de ADS. O resto do cálculo (tarifa, imposto e custo) está completo.',
       }),
       m.cortado && !m.carregando && Alert({
-        tone: 'warning', title: 'A varredura parou antes de fechar os 30 dias',
+        tone: 'warning', title: `A varredura parou antes de fechar os ${m.dias} dias`,
         children: 'Os números abaixo cobrem só os pedidos já lidos. Clique em "Continuar" para completar o período.',
       }),
       Input({
@@ -709,7 +745,7 @@ function blocoAnunciosShopee() {
       eyebrow: 'Shopee · anúncios',
       children: EmptyState({
         icon: 'ads_click',
-        title: 'Nenhum gasto com anúncios nos últimos 30 dias',
+        title: `Nenhum gasto com anúncios nos últimos ${m.dias} dias`,
         children: a && a.campanhas > 0
           ? `${a.campanhas} campanha(s) encontrada(s), nenhuma com gasto no período.`
           : 'Nenhuma campanha ativa foi encontrada nesta loja. Quando houver gasto, cada produto aparece aqui.',
@@ -722,7 +758,7 @@ function blocoAnunciosShopee() {
 
   return Card({
     eyebrow: 'Shopee · anúncios' + (m.ads ? ` · ${m.ads.campanhasComGasto} campanha(s) com gasto` : ''),
-    title: 'Gasto por produto anunciado (30 dias)',
+    title: `Gasto por produto anunciado (${m.dias} dias)`,
     children: h('div', {},
       h('div', { className: 'shp-numeros' },
         cartaoNumero('Gasto total', dinheiro(totalGasto, 'BRL')),
