@@ -123,3 +123,18 @@
 /* Métrica: 200px, o campo de imposto com a dica numa linha. */
 .mlp-imposto { width: 200px; }
 
+/* Cabeçalho clicável da tabela "Ver gasto por anúncio" (mesmo padrão do
+   painel da Amazon): reseta o <button> e herda a tipografia do <th>. */
+.mlp-th-ordenar {
+    all: unset;
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+}
+.mlp-th-ordenar:hover,
+.mlp-th-ordenar:focus-visible {
+    color: var(--text-title);
+}
+

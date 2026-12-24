@@ -55,13 +55,16 @@ const CACHE_HORAS_ADS = 6;
 // página inicial (home-resumo.js) reusar a MESMA busca/conta.
 /** @type {{ resumo: Resumo | null, em: number | null, carregando: boolean, erro: string | null,
  *   dias: number, custos: Record<string, number>, impostoPct: number, erroCustos: string | null, custosCarregados: boolean,
- *   ads: { carregando: boolean, painel: any | null },
- *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null } }} */
+ *   ads: { carregando: boolean, painel: any | null, ordenar: { coluna: string, desc: boolean } },
+ *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null, filtroMargem: string } }} */
 export const estado = {
   resumo: null, em: null, carregando: false, erro: null,
   dias: 30, custos: {}, impostoPct: 0, erroCustos: null, custosCarregados: false,
-  ads: { carregando: false, painel: null },
-  ui: { custoAberto: false, anunciosAberto: false, detalheId: null },
+  // Ordenação clicável da tabela "Ver gasto por anúncio" — mesmo pedido já
+  // atendido no painel da Amazon, pra achar rápido o que está com ACOS alto
+  // ou vendas no negativo sem rolar a lista toda.
+  ads: { carregando: false, painel: null, ordenar: { coluna: 'resultado', desc: false } },
+  ui: { custoAberto: false, anunciosAberto: false, detalheId: null, filtroMargem: '' },
 };
 
 // ── Formatação ────────────────────────────────────────────────────────
@@ -463,6 +466,17 @@ function celulaComissaoMl(i) {
   }, reais(i.comissaoUn + (i.freteUn || 0)));
 }
 
+// Busca por nome ou SKU na tabela "Cadastrar custo por produto" — mesmo
+// pedido já atendido no painel da Amazon e do Shopee, pra achar um produto
+// sem rolar a lista toda.
+/** @param {Resumo} r @returns {ItemVendido[]} */
+function itensMargemMlFiltrados(r) {
+  const termo = estado.ui.filtroMargem.trim().toLowerCase();
+  if (!termo) return r.vendas.topItens;
+  return r.vendas.topItens.filter((i) =>
+    (i.titulo || '').toLowerCase().includes(termo) || i.id.toLowerCase().includes(termo));
+}
+
 /** @param {Resumo} r */
 function blocoMargemMl(r) {
   const imposto = Input({
@@ -475,22 +489,37 @@ function blocoMargemMl(r) {
     on: { change: (e) => salvarImposto(/** @type {HTMLInputElement} */ (e.target).value) },
   });
 
+  const filtrados = itensMargemMlFiltrados(r);
+  const busca = Input({
+    type: 'search',
+    placeholder: 'Buscar por nome ou SKU…',
+    value: estado.ui.filtroMargem,
+    attrs: { 'aria-label': 'Buscar produto por nome ou SKU' },
+    on: {
+      change: (e) => { estado.ui.filtroMargem = /** @type {HTMLInputElement} */ (e.target).value; desenhar(); },
+      keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
+    },
+  });
+
   const corpo = !r.vendas.topItens.length
     ? EmptyState({ icon: 'calculate', title: 'Nenhuma venda no período', children: 'Sem vendas não há preço nem comissão real para calcular.' })
     : h('div', {},
         imposto,
-        DataTable({
-          columns: [
-            { key: 'titulo', label: 'Anúncio', primary: true, render: (/** @type {ItemVendido} */ i) => h('div', {},
-              i.link ? h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, i.titulo) : h('span', {}, i.titulo),
-              h('span', { className: 'mlp-celula-nota' }, i.id)) },
-            { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemVendido} */ i) => reais(i.precoMedio) },
-            { key: 'comissao', label: 'Comissão + frete (média)', align: 'right', render: celulaComissaoMl },
-            { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemVendido} */ i) => String(i.unidades) },
-            { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMl },
-          ],
-          rows: r.vendas.topItens,
-        }),
+        busca,
+        filtrados.length
+          ? DataTable({
+              columns: [
+                { key: 'titulo', label: 'Anúncio', primary: true, render: (/** @type {ItemVendido} */ i) => h('div', {},
+                  i.link ? h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, i.titulo) : h('span', {}, i.titulo),
+                  h('span', { className: 'mlp-celula-nota' }, i.id)) },
+                { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemVendido} */ i) => reais(i.precoMedio) },
+                { key: 'comissao', label: 'Comissão + frete (média)', align: 'right', render: celulaComissaoMl },
+                { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemVendido} */ i) => String(i.unidades) },
+                { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMl },
+              ],
+              rows: filtrados,
+            })
+          : h('p', { className: 'mlp-sub' }, `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
         h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
           `Só os ${r.vendas.topItens.length} anúncios que mais venderam no período — não é o catálogo inteiro.`));
 
@@ -506,6 +535,57 @@ function blocoMargemMl(r) {
       h('summary', {}, 'Cadastrar custo por produto'),
       h('div', { style: { marginTop: '1rem' } }, corpo)),
   });
+}
+
+/** @param {any} a */
+function celulaResultadoAnuncioMl(a) {
+  const resultado = a.metricas.receitaAds - a.metricas.investimento;
+  return h('strong', { style: { color: resultado >= 0 ? 'var(--success)' : 'var(--danger)' } }, dinheiro(resultado));
+}
+
+// TACOS (gasto / vendas totais, com ou sem anúncio) em vez do ACOS (gasto /
+// só as vendas atribuídas ao anúncio) — mesma distinção feita no painel da
+// Amazon, pra não esconder que um anúncio caro pode estar puxando venda
+// orgânica também.
+/** @param {any} a @returns {number} */
+function vendasTotaisAnuncioMl(a) {
+  return a.metricas.receitaAds + a.metricas.receitaOrganica;
+}
+
+/** @param {any} a @param {string} coluna @returns {number} */
+function valorOrdenarAnuncioMl(a, coluna) {
+  switch (coluna) {
+    case 'impressoes': return a.metricas.impressoes;
+    case 'cliques': return a.metricas.cliques;
+    case 'gasto': return a.metricas.investimento;
+    case 'vendas': return a.metricas.receitaAds;
+    case 'unidades': return a.metricas.unidadesAds;
+    case 'acos': return a.metricas.receitaAds > 0 ? a.metricas.investimento / a.metricas.receitaAds : -Infinity;
+    case 'tacos': { const v = vendasTotaisAnuncioMl(a); return v > 0 ? a.metricas.investimento / v : -Infinity; }
+    case 'resultado': return a.metricas.receitaAds - a.metricas.investimento;
+    default: return 0;
+  }
+}
+
+// Clicar no cabeçalho ordena por aquela coluna — mesmo recurso do painel da
+// Amazon, pra achar rápido quem está com ACOS alto ou vendas no negativo
+// sem rolar a tabela inteira.
+/** @param {string} coluna */
+function alternarOrdemAnuncioMl(coluna) {
+  const o = estado.ads.ordenar;
+  estado.ads.ordenar = o.coluna === coluna ? { coluna, desc: !o.desc } : { coluna, desc: true };
+  desenhar();
+}
+
+/** @param {string} texto @param {string} coluna */
+function rotuloOrdenavelMl(texto, coluna) {
+  const ativa = estado.ads.ordenar.coluna === coluna;
+  const seta = ativa ? (estado.ads.ordenar.desc ? ' ↓' : ' ↑') : '';
+  return h('button', {
+    className: 'mlp-th-ordenar',
+    attrs: { type: 'button', 'aria-label': 'Ordenar por ' + texto },
+    on: { click: () => alternarOrdemAnuncioMl(coluna) },
+  }, texto + seta);
 }
 
 function blocoAnunciosMl() {
@@ -553,13 +633,21 @@ function blocoAnunciosMl() {
           DataTable({
             columns: [
               { key: 'titulo', label: 'Anúncio', primary: true, render: (/** @type {any} */ a) => h('div', {}, h('strong', {}, a.titulo), h('span', { className: 'mlp-celula-nota' }, a.itemId)) },
-              { key: 'cliques', label: 'Cliques', align: 'right', render: (/** @type {any} */ a) => num(a.metricas.cliques) },
-              { key: 'gasto', label: 'Gasto com ads', align: 'right', render: (/** @type {any} */ a) => reais(a.metricas.investimento) },
-              { key: 'vendas', label: 'Vendas atribuídas', align: 'right', render: (/** @type {any} */ a) => reais(a.metricas.receitaAds) },
-              { key: 'acos', label: 'ACOS', align: 'right', render: (/** @type {any} */ a) => acos(a.metricas.investimento, a.metricas.receitaAds) },
+              { key: 'impressoes', label: rotuloOrdenavelMl('Impressões', 'impressoes'), align: 'right', render: (/** @type {any} */ a) => num(a.metricas.impressoes) },
+              { key: 'cliques', label: rotuloOrdenavelMl('Cliques', 'cliques'), align: 'right', render: (/** @type {any} */ a) => num(a.metricas.cliques) },
+              { key: 'gasto', label: rotuloOrdenavelMl('Gasto com ads', 'gasto'), align: 'right', render: (/** @type {any} */ a) => reais(a.metricas.investimento) },
+              { key: 'vendas', label: rotuloOrdenavelMl('Vendas atribuídas', 'vendas'), align: 'right', render: (/** @type {any} */ a) => reais(a.metricas.receitaAds) },
+              { key: 'unidades', label: rotuloOrdenavelMl('Unidades', 'unidades'), align: 'right', render: (/** @type {any} */ a) => num(a.metricas.unidadesAds) },
+              { key: 'acos', label: rotuloOrdenavelMl('ACOS', 'acos'), align: 'right', render: (/** @type {any} */ a) => acos(a.metricas.investimento, a.metricas.receitaAds) },
+              { key: 'tacos', label: rotuloOrdenavelMl('TACOS', 'tacos'), align: 'right', render: (/** @type {any} */ a) => acos(a.metricas.investimento, vendasTotaisAnuncioMl(a)) },
+              { key: 'resultado', label: rotuloOrdenavelMl('Vendas − gasto', 'resultado'), align: 'right', render: celulaResultadoAnuncioMl },
             ],
-            // Pior resultado primeiro (vendas atribuídas − gasto no topo).
-            rows: [...anuncios].sort((a, b) => (a.metricas.receitaAds - a.metricas.investimento) - (b.metricas.receitaAds - b.metricas.investimento)),
+            // Ordena pela coluna clicada (ver alternarOrdemAnuncioMl) — padrão
+            // é "pior resultado primeiro" (vendas atribuídas − gasto, o mais
+            // negativo no topo), mesmo padrão do painel da Amazon.
+            rows: [...anuncios].sort((a, b) =>
+              (valorOrdenarAnuncioMl(a, estado.ads.ordenar.coluna) - valorOrdenarAnuncioMl(b, estado.ads.ordenar.coluna))
+              * (estado.ads.ordenar.desc ? -1 : 1)),
           }),
           h('p', { style: { marginTop: '1rem' } }, Button({ variant: 'outline', size: 'sm', children: 'Abrir Painel de Patrocinados completo', on: { click: () => irPara('view-ads') } }))))),
   });
