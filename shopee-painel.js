@@ -54,7 +54,7 @@ export const estado = {
   // Estado aberto/fechado do <details> "Cadastrar custo por produto" — igual
   // ao painel da Amazon, desenhar() reconstrói o DOM inteiro a cada chamada
   // (ex.: a cada custo salvo), o que resetaria um <details open> nativo.
-  ui: { custoAberto: false },
+  ui: { custoAberto: false, filtroMargem: '' },
 };
 
 /** @param {string} path @param {number} [timeoutMs] */
@@ -188,6 +188,19 @@ function derivarItensMargem() {
       moeda: it.moeda,
     };
   }).sort((a, b) => b.receita - a.receita || (b.adsGasto || 0) - (a.adsGasto || 0));
+}
+
+// Busca por nome ou SKU na tabela "Margem por produto" — mesmo pedido já
+// atendido no painel da Amazon, pra achar um produto numa lista longa sem
+// precisar rolar tudo ou decorar o SKU exato.
+/** @returns {ItemMargemShopee[]} */
+function itensMargemFiltrados() {
+  const termo = estado.ui.filtroMargem.trim().toLowerCase();
+  if (!termo) return estado.margem.itens;
+  return estado.margem.itens.filter((it) =>
+    (it.nome || '').toLowerCase().includes(termo)
+    || (it.sku || '').toLowerCase().includes(termo)
+    || it.id.toLowerCase().includes(termo));
 }
 
 // Teto de fatias por rodada: evita que uma conta gigante fique buscando
@@ -606,17 +619,31 @@ function blocoMargem() {
         tone: 'warning', title: 'A varredura parou antes de fechar os 30 dias',
         children: 'Os números abaixo cobrem só os pedidos já lidos. Clique em "Continuar" para completar o período.',
       }),
-      DataTable({
-        columns: [
-          { key: 'produto', label: 'Produto', primary: true, render: celulaProduto },
-          { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => it.unidades.toLocaleString('pt-BR') },
-          { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
-          { key: 'taxa', label: 'Tarifa Shopee (un.)', align: 'right', render: celulaTaxa },
-          { key: 'ads', label: 'Gasto com ADS', align: 'right', render: celulaAds },
-          { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
-        ],
-        rows: m.itens,
+      Input({
+        type: 'search',
+        placeholder: 'Buscar por nome ou SKU…',
+        value: estado.ui.filtroMargem,
+        attrs: { 'aria-label': 'Buscar produto por nome ou SKU' },
+        // change (não input): desenhar() troca o DOM inteiro a cada chamada;
+        // um redesenho por tecla tiraria o foco do campo a cada letra.
+        on: {
+          change: (e) => { estado.ui.filtroMargem = /** @type {HTMLInputElement} */ (e.target).value; desenhar(); },
+          keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
+        },
       }),
+      itensMargemFiltrados().length
+        ? DataTable({
+            columns: [
+              { key: 'produto', label: 'Produto', primary: true, render: celulaProduto },
+              { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => it.unidades.toLocaleString('pt-BR') },
+              { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargemShopee} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
+              { key: 'taxa', label: 'Tarifa Shopee (un.)', align: 'right', render: celulaTaxa },
+              { key: 'ads', label: 'Gasto com ADS', align: 'right', render: celulaAds },
+              { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
+            ],
+            rows: itensMargemFiltrados(),
+          })
+        : h('p', { className: 'shp-sub' }, `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
       h('div', { className: 'shp-margem-acao' },
         h('span', { className: 'shp-sub' },
           `${m.pedidosAnalisados} pedido(s) analisado(s)`
