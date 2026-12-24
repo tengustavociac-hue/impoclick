@@ -104,7 +104,7 @@ export const estado = {
   // parte porque desenhar() reconstrói o DOM inteiro a cada chamada (ex.: a
   // cada tecla salva um custo), o que resetaria qualquer <details open>
   // nativo pro estado fechado de novo.
-  ui: { custoAberto: false, anunciosAberto: false },
+  ui: { custoAberto: false, anunciosAberto: false, filtroMargem: '' },
 };
 
 /** @param {string} path @param {number} [timeoutMs] @param {{ method?: string, body?: string }} [opts] */
@@ -481,6 +481,17 @@ function derivarItensMargem() {
       titulo: it.titulo,
     }))
     .sort((a, b) => b.unidades - a.unidades);
+}
+
+// Busca por nome OU SKU na tabela "Margem por produto" (ver estado.ui.filtroMargem)
+// — pedido do usuário depois de confundir dois SKUs quase iguais (mesmo título,
+// um com "_FBA2" a mais no código) numa lista de 60+ produtos.
+/** @returns {ItemMargem[]} */
+function itensMargemFiltrados() {
+  const termo = estado.ui.filtroMargem.trim().toLowerCase();
+  if (!termo) return estado.margem.itens;
+  return estado.margem.itens.filter((it) =>
+    it.sku.toLowerCase().includes(termo) || (it.titulo || '').toLowerCase().includes(termo));
 }
 
 // Teto de rechamadas automáticas de buscarMargem() dentro de um só cálculo —
@@ -1144,16 +1155,37 @@ function blocoMargem() {
                 `${m.pedidosAnalisados} pedido(s) analisado(s) nos ${rotuloJanelaMargem()}` + (m.pedidosComErro ? `, ${m.pedidosComErro} página(s) com erro` : '')
                 + (m.cortado ? ' — ainda falta processar pedidos do período; clique em "Continuar carregando" pra completar.' : '.')),
               imposto,
-              DataTable({
-                columns: [
-                  { key: 'sku', label: 'SKU', primary: true },
-                  { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
-                  { key: 'taxa', label: 'Taxa Amazon (média)', align: 'right', render: celulaTaxaMargem },
-                  { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemMargem} */ it) => String(it.unidades) },
-                  { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
-                ],
-                rows: m.itens,
+              // Pedido do usuário: achar um produto na lista só pelo SKU é fácil
+              // de confundir quando dois códigos quase iguais (ex.: um com "_FBA2"
+              // a mais) são o mesmo anúncio em canais diferentes — filtra por
+              // nome OU código, sem exigir a grafia exata.
+              Input({
+                type: 'search',
+                placeholder: 'Buscar por nome ou SKU…',
+                value: estado.ui.filtroMargem,
+                attrs: { 'aria-label': 'Buscar produto por nome ou SKU' },
+                // change (não input): desenhar() troca o DOM inteiro a cada
+                // chamada, e um redesenho por tecla digitada tiraria o foco do
+                // campo a cada letra. Enter aplica na hora, sem precisar clicar
+                // fora — mesmo padrão do campo de custo logo abaixo.
+                on: {
+                  change: (e) => { estado.ui.filtroMargem = /** @type {HTMLInputElement} */ (e.target).value; desenhar(); },
+                  keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') /** @type {HTMLInputElement} */ (e.target).blur(); },
+                },
               }),
+              itensMargemFiltrados().length
+                ? DataTable({
+                    columns: [
+                      { key: 'sku', label: 'SKU', primary: true },
+                      { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
+                      { key: 'taxa', label: 'Taxa Amazon (média)', align: 'right', render: celulaTaxaMargem },
+                      { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemMargem} */ it) => String(it.unidades) },
+                      { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
+                    ],
+                    rows: itensMargemFiltrados(),
+                  })
+                : h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem', marginTop: '0.5rem' } },
+                    `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
               m.itens.some((it) => estado.custos[CHAVE_CUSTO(it.sku)] != null) && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
                 '* ainda sem o gasto de Ads descontado (amostra de pedidos incompleta) — clique em "Continuar carregando pedidos".'),
               h('div', { style: { marginTop: '0.75rem', display: 'flex', gap: '0.5rem' } },
