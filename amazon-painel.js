@@ -790,13 +790,17 @@ function contaMargemItem(it) {
   const imposto = it.precoMedioUn * (estado.impostoPct / 100);
   const lucroPreAdsUn = it.precoMedioUn - it.taxaMediaUn - imposto - custoUn;
   const resumoAds = adsResumoPorSku()[it.sku] || { gasto: 0, vendas: 0, pedidos: 0 };
-  // buscarMargem() já busca pedidos/unidades na MESMA janela de dias do
-  // relatório de Ads carregado (estado.margem.diasJanelaUsada) — então o
-  // gasto de Ads aqui pode ser dividido direto pelas unidades, sem escalar
-  // pra outro período. Quando os dois NÃO baterem (relatório de Ads novo
-  // carregado depois da última vez que a margem rodou), o aviso em
-  // blocoVisaoLiquida() pede pra recalcular antes de confiar nesse número.
-  const gastoAdsNaJanela = resumoAds.gasto;
+  // buscarMargem() TENTA buscar pedidos/unidades na mesma janela do relatório
+  // de Ads (estado.margem.diasJanelaUsada), mas pode não conseguir — ex.: ao
+  // abrir a aba, a margem dispara em paralelo com a busca do relatório de
+  // Ads (ver abrir()) e pode começar antes dele terminar de carregar, caindo
+  // de volta pra 30 dias mesmo com um relatório de 90 dias já salvo. Por
+  // segurança, SEMPRE escala o gasto pra proporção da janela que a margem
+  // realmente usou — quando as duas baterem (caso comum) o fator é 1 e não
+  // muda nada; quando não baterem, evita ratear gasto de um período inteiro
+  // por unidades de um período menor (o que já inflou o líquido antes).
+  const fatorJanela = estado.margem.diasJanelaUsada / diasPeriodoAds();
+  const gastoAdsNaJanela = resumoAds.gasto * fatorJanela;
   const adsUn = gastoAdsNaJanela > 0 && it.unidades > 0 ? gastoAdsNaJanela / it.unidades : 0;
   const lucroUn = lucroPreAdsUn - adsUn;
   // Vendas totais do SKU na mesma janela de dias das unidades (Finances API,
@@ -1166,8 +1170,14 @@ export async function abrir() {
     carregouUmaVez = true;
     // buscarMargem() dispara sozinho (sem esperar o clique em "Calcular
     // margem") pra vendas/pedidos/líquido já aparecerem ao abrir a aba —
-    // pedido do usuário. Roda em paralelo com o status, não depende dele.
-    await Promise.all([buscarStatus(), buscarStatusAds(), buscarMargem()]);
+    // pedido do usuário. Espera buscarStatusAds() terminar primeiro (rápido,
+    // só lê o que o cron já salvou) pra decidir a janela de dias com o
+    // relatório de Ads já carregado em estado.ads.produtos — senão cairia
+    // sempre em 30 dias (ver contaMargemItem, que tem um fallback de escala
+    // pra esse caso, mas o resultado fica mais preciso buscando a janela
+    // certa desde o início).
+    await Promise.all([buscarStatus(), buscarStatusAds()]);
+    await buscarMargem();
   }
 }
 
