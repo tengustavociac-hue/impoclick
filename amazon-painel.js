@@ -65,6 +65,10 @@ export const estado = {
     enviandoCsv: false,
     /** @type {string | null} Erro ao interpretar/enviar o CSV do relatório de anúncios. */
     erroCsv: null,
+    // Ordenação clicável da tabela "Ver gasto por produto/campanha" — pedido
+    // do usuário pra achar rápido o que está com ACOS alto ou vendas no
+    // negativo sem precisar rolar a lista toda.
+    ordenar: { coluna: 'resultado', desc: false },
   },
   margem: {
     carregando: false,
@@ -559,6 +563,52 @@ function celulaResultadoAds(p) {
   return h('strong', { style: { color: resultado >= 0 ? 'var(--success)' : 'var(--danger)' } }, dinheiro(resultado, 'BRL'));
 }
 
+// SKU é o elo entre a linha de ASIN+campanha (estado.ads.produtos, o que o
+// relatório da Amazon Ads dá) e o item da margem (estado.margem.itens, o que
+// a Finances API dá) — é de lá que vêm "unidades vendidas" e o TACOS pedidos
+// nesta tabela, já que o relatório de Ads sozinho não sabe o total vendido.
+/** @param {string | null | undefined} sku @returns {ItemMargem | undefined} */
+function itemPorSkuAds(sku) {
+  return sku ? estado.margem.itens.find((x) => x.sku === sku) : undefined;
+}
+
+/** @param {ProdutoAnunciado} p @param {string} coluna @returns {number} */
+function valorOrdenarAds(p, coluna) {
+  switch (coluna) {
+    case 'impressoes': return p.impressoes;
+    case 'cliques': return p.cliques;
+    case 'gasto': return p.gasto;
+    case 'vendas': return p.vendas_atribuidas;
+    case 'acos': return p.vendas_atribuidas > 0 ? p.gasto / p.vendas_atribuidas : -Infinity;
+    case 'resultado': return p.vendas_atribuidas - p.gasto;
+    case 'unidades': { const it = itemPorSkuAds(p.sku); return it ? it.unidades : -Infinity; }
+    case 'tacos': { const it = itemPorSkuAds(p.sku); const c = it && contaMargemItem(it); return c && c.tacos != null ? c.tacos : -Infinity; }
+    default: return 0;
+  }
+}
+
+// Clicar no cabeçalho ordena por aquela coluna — pedido do usuário pra achar
+// rápido quem está com ACOS alto ou vendas no negativo, sem rolar a tabela
+// inteira. 1º clique numa coluna nova = maior valor primeiro; clicar de novo
+// na mesma coluna inverte.
+/** @param {string} coluna */
+function alternarOrdemAds(coluna) {
+  const o = estado.ads.ordenar;
+  estado.ads.ordenar = o.coluna === coluna ? { coluna, desc: !o.desc } : { coluna, desc: true };
+  desenhar();
+}
+
+/** @param {string} texto @param {string} coluna */
+function rotuloOrdenavel(texto, coluna) {
+  const ativa = estado.ads.ordenar.coluna === coluna;
+  const seta = ativa ? (estado.ads.ordenar.desc ? ' ↓' : ' ↑') : '';
+  return h('button', {
+    type: 'button', className: 'amp-th-ordenar',
+    attrs: { 'aria-label': 'Ordenar por ' + texto },
+    on: { click: () => alternarOrdemAds(coluna) },
+  }, texto + seta);
+}
+
 function blocoAnuncios() {
   const status = estado.ads.status;
   if (status == null) {
@@ -628,18 +678,23 @@ function blocoAnuncios() {
             columns: [
               { key: 'asin', label: 'ASIN / SKU', primary: true, render: (/** @type {ProdutoAnunciado} */ p) => h('div', {}, h('strong', {}, p.asin), p.sku && h('div', { style: { color: 'var(--text-muted)', fontSize: '0.8rem' } }, p.sku)) },
               { key: 'campaign_name', label: 'Campanha', render: (/** @type {ProdutoAnunciado} */ p) => p.campaign_name || p.campaign_id },
-              { key: 'impressoes', label: 'Impressões', align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => p.impressoes.toLocaleString('pt-BR') },
-              { key: 'cliques', label: 'Cliques', align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => p.cliques.toLocaleString('pt-BR') },
-              { key: 'gasto', label: 'Gasto com ads', align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => dinheiro(p.gasto, 'BRL') },
-              { key: 'vendas', label: 'Vendas atribuídas', align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => dinheiro(p.vendas_atribuidas, 'BRL') },
-              { key: 'acos', label: 'ACOS', align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => acos(p.gasto, p.vendas_atribuidas) },
-              { key: 'resultado', label: 'Vendas − gasto', align: 'right', render: celulaResultadoAds },
+              { key: 'impressoes', label: rotuloOrdenavel('Impressões', 'impressoes'), align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => p.impressoes.toLocaleString('pt-BR') },
+              { key: 'cliques', label: rotuloOrdenavel('Cliques', 'cliques'), align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => p.cliques.toLocaleString('pt-BR') },
+              { key: 'gasto', label: rotuloOrdenavel('Gasto com ads', 'gasto'), align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => dinheiro(p.gasto, 'BRL') },
+              { key: 'vendas', label: rotuloOrdenavel('Vendas atribuídas', 'vendas'), align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => dinheiro(p.vendas_atribuidas, 'BRL') },
+              { key: 'unidades', label: rotuloOrdenavel('Unidades vendidas', 'unidades'), align: 'right',
+                render: (/** @type {ProdutoAnunciado} */ p) => { const it = itemPorSkuAds(p.sku); return it ? it.unidades.toLocaleString('pt-BR') : '—'; } },
+              { key: 'acos', label: rotuloOrdenavel('ACOS', 'acos'), align: 'right', render: (/** @type {ProdutoAnunciado} */ p) => acos(p.gasto, p.vendas_atribuidas) },
+              { key: 'tacos', label: rotuloOrdenavel('TACOS', 'tacos'), align: 'right',
+                render: (/** @type {ProdutoAnunciado} */ p) => { const it = itemPorSkuAds(p.sku); const c = it && contaMargemItem(it); return c && c.tacos != null ? num(c.tacos * 100) + '%' : '—'; } },
+              { key: 'resultado', label: rotuloOrdenavel('Vendas − gasto', 'resultado'), align: 'right', render: celulaResultadoAds },
             ],
-            // Pior resultado primeiro (vendas atribuídas − gasto, o mais
-            // negativo no topo) — pedido do usuário: ver de cara quais
-            // anúncios estão dando prejuízo, sem precisar rolar a tabela.
+            // Ordena pela coluna clicada (ver alternarOrdemAds) — padrão é
+            // "pior resultado primeiro" (vendas atribuídas − gasto, o mais
+            // negativo no topo), igual pedido antes do usuário.
             rows: [...estado.ads.produtos].sort((a, b) =>
-              (a.vendas_atribuidas - a.gasto) - (b.vendas_atribuidas - b.gasto)),
+              (valorOrdenarAds(a, estado.ads.ordenar.coluna) - valorOrdenarAds(b, estado.ads.ordenar.coluna))
+              * (estado.ads.ordenar.desc ? -1 : 1)),
           }),
           h('div', { style: { marginTop: '1rem' } }, blocoUploadCsvAds())))),
   });

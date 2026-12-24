@@ -145,6 +145,22 @@ a.amp-liquido-sku:focus-visible {
     color: var(--text-title);
 }
 
+/* Cabeçalho clicável da tabela "Ver gasto por produto/campanha" (amazon-ads):
+   reseta o <button> e herda a tipografia do <th> (maiúsculas, tracking, cor)
+   pra parecer texto normal até o usuário passar o mouse. */
+.amp-th-ordenar {
+    all: unset;
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+}
+.amp-th-ordenar:hover,
+.amp-th-ordenar:focus-visible {
+    color: var(--text-title);
+}
+
 /* Margem % ao lado do valor no modal: sem cor própria, pra herdar a verde ou
    vermelha da linha. */
 .amp-linha-margem {
