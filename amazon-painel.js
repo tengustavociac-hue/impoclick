@@ -89,6 +89,8 @@ export const estado = {
     // busca foi (re)iniciada — pedido do usuário pra não ratear gasto de Ads
     // de N dias por unidades de uma janela diferente (ver buscarMargem).
     diasJanelaUsada: 30,
+    // Quantas vezes buscarMargem() já se rechamou sozinho (ver RODADAS_AUTO_MAX).
+    rodadasAuto: 0,
     /** @type {string | null} */
     erro: null,
     /** @type {string | null} SKU com o detalhamento da taxa aberto no momento. */
@@ -481,10 +483,17 @@ function derivarItensMargem() {
     .sort((a, b) => b.unidades - a.unidades);
 }
 
+// Teto de rechamadas automáticas de buscarMargem() dentro de um só cálculo —
+// cada uma busca até ~35s de pedidos (ver AMAZON_MARGEM_ORCAMENTO_MS no
+// backend). 12 rodadas cobre bem mais que o normal de uma conta de 90 dias
+// sem deixar uma conta anormalmente grande martelando a Amazon pra sempre.
+const RODADAS_AUTO_MAX = 12;
+
 // reiniciar=true (1º cálculo ou botão "Recomeçar do zero") zera o acumulado
 // e busca a partir do início do período de novo — reiniciar=false (botão
-// "Continuar carregando pedidos", raro agora) retoma de
-// estado.margem.nextToken, sem perder o que as páginas anteriores somaram.
+// "Continuar carregando pedidos", só aparece se passar do teto de rodadas
+// automáticas) retoma de estado.margem.nextToken, sem perder o que as
+// páginas anteriores somaram.
 /** @param {boolean} [reiniciar] */
 async function buscarMargem(reiniciar) {
   if (!estado.custosCarregados) await buscarCustos();
@@ -494,6 +503,7 @@ async function buscarMargem(reiniciar) {
     estado.margem.nextToken = null;
     estado.margem.pedidosAnalisados = 0;
     estado.margem.pedidosComErro = 0;
+    estado.margem.rodadasAuto = 0;
     // Pedido do usuário: se já tem um relatório de Ads carregado cobrindo
     // mais que 30 dias, busca pedidos/unidades na MESMA janela, em vez de
     // sempre travar em 30 dias — ratear gasto de 90 dias por unidades de só
@@ -531,6 +541,22 @@ async function buscarMargem(reiniciar) {
   estado.margem.nextToken = r.proximoToken || null;
   estado.margem.cortado = !!r.cortado;
   desenhar();
+
+  // Pedido do usuário: não fazer ele clicar em "Continuar carregando" várias
+  // vezes pra fechar os 90 dias — continua sozinho enquanto cortado=true,
+  // igual uma conta grande precisaria de vários cliques manuais antes. O
+  // teto (RODADAS_AUTO_MAX) é só pra não martelar a Amazon pra sempre numa
+  // conta anormalmente grande; passado isso, volta a pedir clique manual em
+  // "Continuar carregando pedidos" (continua de onde parou, nada se perde).
+  if (estado.margem.cortado) {
+    estado.margem.rodadasAuto = (estado.margem.rodadasAuto || 0) + 1;
+    if (estado.margem.rodadasAuto < RODADAS_AUTO_MAX) {
+      await buscarMargem(false);
+      return;
+    }
+  } else {
+    estado.margem.rodadasAuto = 0;
+  }
 }
 
 // ── Tela ─────────────────────────────────────────────────────────────
@@ -1103,10 +1129,11 @@ function blocoMargem() {
   const corpo = !m.carregouUmaVez
     ? h('div', {},
         h('p', { style: { color: 'var(--text-muted)' } },
-          `Soma o preço e as taxas reais de cada venda dos ${janelaPreview} (Finances API) e agrupa por SKU — cobre só quem já vendeu nesse período, não o catálogo inteiro. Costuma fechar numa chamada só; em contas com muito volume pode pedir um "Continuar carregando" a mais.`),
+          `Soma o preço e as taxas reais de cada venda dos ${janelaPreview} (Finances API) e agrupa por SKU — cobre só quem já vendeu nesse período, não o catálogo inteiro. Em contas com muito volume continua buscando sozinho até fechar o período inteiro.`),
         Button({ variant: 'primary', children: 'Calcular margem', disabled: m.carregando, on: { click: () => buscarMargem() } }))
     : m.carregando
-      ? h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando…')
+      ? h('p', { style: { color: 'var(--text-muted)' } },
+          m.pedidosAnalisados > 0 ? `Calculando… ${m.pedidosAnalisados} pedido(s) já analisado(s).` : 'Calculando…')
       : m.erro
         ? h('div', {}, Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
             Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } }))
