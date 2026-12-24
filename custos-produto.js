@@ -192,7 +192,11 @@ async function buscarPlataforma(plataforma) {
     } while (proximo != null && paginas < CPD_TETO_PAGINAS);
   } finally {
     p.proximo = proximo;
-    p.concluido = !p.cortado;
+    // Erro na primeira página (ou em qualquer retomada) não é "busca
+    // concluída" — sem o `!p.erro` aqui, uma falha de rede na 1ª chamada
+    // deixava p.cortado em false (nunca chegou a ser setado) e o catch virava
+    // "concluído" com a tabela vazia, escondendo que a busca nem rodou.
+    p.concluido = !p.erro && !p.cortado;
     p.buscando = false;
     desenhar();
   }

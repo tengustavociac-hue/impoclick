@@ -251,16 +251,17 @@ function contaDoItem(i) {
 // anúncio patrocinado — mesma ideia do resumoLiquidoMargem() do painel da
 // Amazon, mas sem a complicação de amostra parcial (o resumo do ML já vem
 // completo, não paginado aos poucos).
-/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, temAlgumAds: boolean }} */
+/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean }} */
 export function resumoLiquidoMl() {
   const r = /** @type {Resumo} */ (estado.resumo);
   const mapaAds = mapaAnunciosAds();
   const linhas = [];
+  const semCustoTitulos = [];
   let temAlgumAds = false;
 
   for (const i of r.vendas.topItens) {
     const c = contaDoItem(i);
-    if (!c) continue;
+    if (!c) { semCustoTitulos.push(i.titulo); continue; }
     const anuncio = mapaAds.get(i.id);
     let lucroTotal = c.lucro;
     let lucroPct = c.margemPct;
@@ -281,7 +282,7 @@ export function resumoLiquidoMl() {
   const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
   return {
     vendasTotais: r.vendas.unidades, pedidos: r.vendas.pedidos, linhas, liquidoTotal, noPrejuizo,
-    semCustoCount: r.vendas.topItens.length - linhas.length, temAlgumAds,
+    semCustoCount: semCustoTitulos.length, semCustoTitulos, temAlgumAds,
   };
 }
 
@@ -294,6 +295,17 @@ function cartaoNumero(rotulo, valor, cor, nota) {
     h('div', { style: { fontSize: '1.4rem', fontWeight: '700', color: cor || 'var(--text-title)', marginTop: '0.2rem' } }, valor),
     nota && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.25rem' } }, nota),
   ] });
+}
+
+// Abre "Cadastrar custo por produto" e rola até lá — alvo do cartão "Custo
+// pendente" abaixo, pra não deixar o aviso só na letra pequena do rodapé.
+function abrirCadastroCusto() {
+  estado.ui.custoAberto = true;
+  desenhar();
+  requestAnimationFrame(() => {
+    const el = document.getElementById('mlp-cadastrar-custo');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 }
 
 // Card de topo: resumo em números + lista ordenada (pior primeiro) com barra
@@ -357,11 +369,30 @@ function blocoVisaoLiquidaMl(r) {
         cartaoNumero('Vendas', String(res.vendasTotais)),
         cartaoNumero('Pedidos', String(res.pedidos)),
         cartaoNumero('Líquido total', (res.liquidoTotal >= 0 ? '+ ' : '− ') + reais(Math.abs(res.liquidoTotal)), res.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
-        cartaoNumero('No prejuízo', `${res.noPrejuizo} de ${res.linhas.length}`, res.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
+        cartaoNumero('No prejuízo', `${res.noPrejuizo} de ${res.linhas.length}`, res.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)'),
+        // Só aparece quando falta custo — sem isso, um anúncio vendendo bem
+        // (tipo o saco de pó) some da conta acima sem nenhum aviso visível.
+        res.semCustoCount > 0 && Card({
+          compact: true, interactive: true,
+          attrs: { role: 'button', tabindex: '0', 'aria-label': 'Cadastrar custo dos produtos pendentes' },
+          on: {
+            click: abrirCadastroCusto,
+            keydown: (e) => { if (/** @type {KeyboardEvent} */ (e).key === 'Enter') abrirCadastroCusto(); },
+          },
+          children: [
+            h('div', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', fontWeight: '600' } }, 'Falta cadastro'),
+            h('div', { style: { fontSize: '1.4rem', fontWeight: '700', color: 'var(--warning)', marginTop: '0.2rem' } }, String(res.semCustoCount)),
+            h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.25rem' } },
+              `produto${res.semCustoCount > 1 ? 's' : ''} sem custo — clique pra cadastrar`),
+          ],
+        })),
       lista,
       h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.75rem' } }, 'Clique em um anúncio pra ver o detalhamento completo (preço, comissão, frete, imposto, custo e Ads).'),
+      // O cartão "Falta cadastro" acima já avisa o total; aqui vai o nome de
+      // cada um, pra quem quiser saber qual produto cadastrar sem esperar
+      // abrir "Cadastrar custo por produto" pra descobrir.
       res.semCustoCount > 0 && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.35rem' } },
-        `${res.semCustoCount} anúncio(s) sem custo cadastrado ficaram de fora dessa conta — preencha em "Cadastrar custo por produto" abaixo.`),
+        `Sem custo cadastrado: ${res.semCustoTitulos.join(', ')}.`),
       res.temAlgumAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.35rem' } },
         '* já descontando Ads, no período PRÓPRIO do painel de Patrocinados (pode não ser o mesmo período de vendas escolhido acima).'),
     ],
@@ -523,13 +554,15 @@ function blocoMargemMl(r) {
         h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
           `Só os ${r.vendas.topItens.length} anúncios que mais venderam no período — não é o catálogo inteiro.`));
 
-  // Recolhido por padrão, mesma ideia do painel da Amazon.
+  // Recolhido por padrão, mesma ideia do painel da Amazon. O id é o alvo do
+  // cartão "Falta cadastro" em blocoVisaoLiquidaMl — clicar nele abre e rola
+  // até aqui, pra não precisar procurar a seção manualmente.
   return Card({
     compact: true,
     eyebrow: 'Mercado Livre · pedidos pagos',
     children: h('details', {
       className: 'mlp-detalhe',
-      attrs: { open: estado.ui.custoAberto },
+      attrs: { id: 'mlp-cadastrar-custo', open: estado.ui.custoAberto },
       on: { toggle: (e) => { estado.ui.custoAberto = /** @type {HTMLDetailsElement} */ (e.target).open; } },
     },
       h('summary', {}, 'Cadastrar custo por produto'),
