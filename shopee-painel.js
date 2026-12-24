@@ -8,7 +8,7 @@
  * Conexão (OAuth) fica em Configurações → Integrações, não aqui — ver
  * api/_shopee-helper.js e a memória do projeto.
  */
-import { Card, Button, Alert, EmptyState, DataTable, Input, Select, Badge, h } from './design-system/components/index.js';
+import { Card, Button, Alert, EmptyState, DataTable, Input, Select, Badge, SegmentedControl, h } from './design-system/components/index.js';
 
 // 5 opções (7/15/30/60/90) — Select, não SegmentedControl, que é só até 4
 // opções (ver design-system/components/forms/SegmentedControl.js).
@@ -61,7 +61,7 @@ export const estado = {
   // Estado aberto/fechado do <details> "Cadastrar custo por produto" — igual
   // ao painel da Amazon, desenhar() reconstrói o DOM inteiro a cada chamada
   // (ex.: a cada custo salvo), o que resetaria um <details open> nativo.
-  ui: { custoAberto: false, filtroMargem: '' },
+  ui: { custoAberto: false, filtroMargem: '', faixaMargem: '' },
 };
 
 /** @param {string} path @param {number} [timeoutMs] */
@@ -203,11 +203,37 @@ function derivarItensMargem() {
 /** @returns {ItemMargemShopee[]} */
 function itensMargemFiltrados() {
   const termo = estado.ui.filtroMargem.trim().toLowerCase();
-  if (!termo) return estado.margem.itens;
-  return estado.margem.itens.filter((it) =>
-    (it.nome || '').toLowerCase().includes(termo)
-    || (it.sku || '').toLowerCase().includes(termo)
-    || it.id.toLowerCase().includes(termo));
+  const limiar = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
+  return estado.margem.itens.filter((it) => {
+    if (termo && !((it.nome || '').toLowerCase().includes(termo)
+      || (it.sku || '').toLowerCase().includes(termo)
+      || it.id.toLowerCase().includes(termo))) return false;
+    if (limiar != null) {
+      const c = contaMargemItem(it);
+      if (!c || c.lucroPct >= limiar) return false;
+    }
+    return true;
+  });
+}
+
+// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem
+// sem rolar a lista toda — mesmo recorte nos três painéis (ML, Amazon,
+// Shopee). Usa a margem FINAL (já com Ads, quando houver gasto rateado).
+const FAIXAS_MARGEM = /** @type {const} */ ([
+  { value: '', label: 'Todos' },
+  { value: '20', label: '< 20%' },
+  { value: '10', label: '< 10%' },
+  { value: 'prejuizo', label: 'Prejuízo' },
+]);
+/** @type {Record<string, number>} */
+const LIMIAR_FAIXA_MARGEM = { 20: 0.20, 10: 0.10, prejuizo: 0 };
+
+function seletorFaixaMargem() {
+  return SegmentedControl({
+    options: FAIXAS_MARGEM,
+    value: estado.ui.faixaMargem,
+    onChange: (v) => { estado.ui.faixaMargem = v; desenhar(); },
+  });
 }
 
 // Teto de fatias por rodada: evita que uma conta gigante fique buscando
@@ -655,6 +681,7 @@ function blocoMargem() {
         tone: 'warning', title: `A varredura parou antes de fechar os ${m.dias} dias`,
         children: 'Os números abaixo cobrem só os pedidos já lidos. Clique em "Continuar" para completar o período.',
       }),
+      h('div', { className: 'shp-filtro-margem' }, seletorFaixaMargem()),
       Input({
         type: 'search',
         placeholder: 'Buscar por nome ou SKU…',
@@ -679,7 +706,10 @@ function blocoMargem() {
             ],
             rows: itensMargemFiltrados(),
           })
-        : h('p', { className: 'shp-sub' }, `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
+        : h('p', { className: 'shp-sub' },
+            estado.ui.filtroMargem
+              ? `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`
+              : 'Nenhum produto nessa faixa de margem.'),
       h('div', { className: 'shp-margem-acao' },
         h('span', { className: 'shp-sub' },
           `${m.pedidosAnalisados} pedido(s) analisado(s)`
@@ -802,6 +832,20 @@ function blocoStatus() {
   return null;
 }
 
+// Barrinha de topo com o botão Atualizar, mesmo molde do painel do Mercado
+// Livre e da Amazon (ver topo em ml-painel.js) — pedido do usuário pra
+// deixar os três painéis com a mesma cara.
+function topoShopee() {
+  const carregando = estado.margem.carregando;
+  return h('div', { className: 'shp-topo' },
+    h('div', {},
+      h('h2', { className: 'shp-h' }, 'Painel da Shopee'),
+      h('p', { className: 'shp-topo-sub' }, 'Quanto sobra líquido por produto, depois de tarifa, imposto, custo e Ads.')),
+    h('div', { className: 'shp-acoes' },
+      Button({ variant: 'outline', iconLeft: 'refresh', children: carregando ? 'Atualizando…' : 'Atualizar',
+        disabled: carregando, on: { click: () => { buscarMargem(true); } } })));
+}
+
 function tela() {
   if (estado.status && !estado.status.connected) return h('div', { className: 'shp-grid' }, blocoStatus());
   if (estado.status == null) return h('div', { className: 'shp-grid' }, blocoStatus());
@@ -810,7 +854,7 @@ function tela() {
   // custo) — sem resumo de 30 dias, lista de produtos nem avaliações, por
   // pedido do usuário.
   return h('div', { className: 'shp-grid' },
-    blocoVisaoLiquida(), blocoAnunciosShopee(), blocoMargem(),
+    topoShopee(), blocoVisaoLiquida(), blocoAnunciosShopee(), blocoMargem(),
     modalDetalheMargem());
 }
 

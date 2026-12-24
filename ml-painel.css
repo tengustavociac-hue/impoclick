@@ -123,6 +123,9 @@
 /* Métrica: 200px, o campo de imposto com a dica numa linha. */
 .mlp-imposto { width: 200px; }
 
+/* Espaço entre o campo de imposto e o botão rápido de faixa de margem. */
+.mlp-filtro-margem { margin: 0.75rem 0 0.5rem; }
+
 /* Cabeçalho clicável da tabela "Ver gasto por anúncio" (mesmo padrão do
    painel da Amazon): reseta o <button> e herda a tipografia do <th>. */
 .mlp-th-ordenar {

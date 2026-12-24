@@ -3,6 +3,43 @@
     gap: 1rem;
 }
 
+/* Espaço entre o campo de imposto e o botão rápido de faixa de margem. */
+.amp-filtro-margem {
+    margin: 0.75rem 0 0.5rem;
+}
+
+/* Barrinha de topo (título + Atualizar), mesmo molde do painel do Mercado
+   Livre — ver .mlp-topo/.mlp-h/.mlp-acoes em ml-painel.css. */
+.amp-topo {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+}
+
+.amp-h {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-title-md);
+    font-weight: var(--weight-semibold);
+    letter-spacing: var(--tracking-tight);
+    color: var(--text-title);
+}
+
+.amp-topo-sub {
+    margin: var(--space-1) 0 0;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+}
+
+.amp-acoes {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+}
+
 .amp-taxa-link {
     background: none;
     border: none;

@@ -18,7 +18,7 @@
  * Ads mostra o período real dele.
  */
 import {
-  Card, Button, Input, Select, Badge, Alert, EmptyState, DataTable, h,
+  Card, Button, Input, Select, Badge, Alert, EmptyState, DataTable, SegmentedControl, h,
 } from './design-system/components/index.js';
 // A conta de margem pós-ads é a mesma do painel de Patrocinados — importada
 // em vez de duplicada, porque os dois são módulo ES.
@@ -63,7 +63,7 @@ const CACHE_HORAS_ADS = 6;
  *   dias: number, custos: Record<string, number>, impostoPct: number, erroCustos: string | null, custosCarregados: boolean,
  *   calculandoEmSegundoPlano: boolean,
  *   ads: { carregando: boolean, painel: any | null, ordenar: { coluna: string, desc: boolean } },
- *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null, filtroMargem: string } }} */
+ *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null, filtroMargem: string, faixaMargem: string } }} */
 export const estado = {
   resumo: null, em: null, carregando: false, erro: null,
   dias: 30, custos: {}, impostoPct: 0, erroCustos: null, custosCarregados: false,
@@ -75,7 +75,7 @@ export const estado = {
   // atendido no painel da Amazon, pra achar rápido o que está com ACOS alto
   // ou vendas no negativo sem rolar a lista toda.
   ads: { carregando: false, painel: null, ordenar: { coluna: 'resultado', desc: false } },
-  ui: { custoAberto: false, anunciosAberto: false, detalheId: null, filtroMargem: '' },
+  ui: { custoAberto: false, anunciosAberto: false, detalheId: null, filtroMargem: '', faixaMargem: '' },
 };
 
 // ── Formatação ────────────────────────────────────────────────────────
@@ -548,9 +548,47 @@ function celulaComissaoMl(i) {
 /** @param {Resumo} r @returns {ItemVendido[]} */
 function itensMargemMlFiltrados(r) {
   const termo = estado.ui.filtroMargem.trim().toLowerCase();
-  if (!termo) return r.vendas.topItens;
-  return r.vendas.topItens.filter((i) =>
-    (i.titulo || '').toLowerCase().includes(termo) || i.id.toLowerCase().includes(termo));
+  const limiar = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
+  return r.vendas.topItens.filter((i) => {
+    if (termo && !((i.titulo || '').toLowerCase().includes(termo) || i.id.toLowerCase().includes(termo))) return false;
+    if (limiar != null) {
+      const m = margemFinalPctMl(i);
+      if (m == null || m >= limiar) return false;
+    }
+    return true;
+  });
+}
+
+// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem
+// sem precisar rolar a lista toda nem calcular na cabeça — mesmo recorte nos
+// três painéis (ML, Amazon, Shopee). Usa a margem FINAL (já com Ads, quando
+// o anúncio tiver investimento — mesma conta do modal de detalhe).
+const FAIXAS_MARGEM = /** @type {const} */ ([
+  { value: '', label: 'Todos' },
+  { value: '20', label: '< 20%' },
+  { value: '10', label: '< 10%' },
+  { value: 'prejuizo', label: 'Prejuízo' },
+]);
+/** @type {Record<string, number>} */
+const LIMIAR_FAIXA_MARGEM = { 20: 0.20, 10: 0.10, prejuizo: 0 };
+
+/** @param {ItemVendido} i @returns {number | null} Margem líquida final (%) — mesma conta do modal de detalhe (já com Ads, quando houver). */
+function margemFinalPctMl(i) {
+  const c = contaDoItem(i);
+  if (!c) return null;
+  const custoUn = estado.custos[i.id];
+  const anuncio = mapaAnunciosAds().get(i.id);
+  const contaAds = anuncio ? contaDoAnuncio(anuncio, { custoUn, impostoPct: estado.impostoPct, margemMinimaPct: 10 }) : null;
+  const temAds = !!(contaAds && anuncio.metricas.investimento > 0);
+  return temAds ? contaAds.margemPosAdsPct : c.margemPct;
+}
+
+function seletorFaixaMargem() {
+  return SegmentedControl({
+    options: FAIXAS_MARGEM,
+    value: estado.ui.faixaMargem,
+    onChange: (v) => { estado.ui.faixaMargem = v; desenhar(); },
+  });
 }
 
 /** @param {Resumo} r */
@@ -581,6 +619,7 @@ function blocoMargemMl(r) {
     ? EmptyState({ icon: 'calculate', title: 'Nenhuma venda no período', children: 'Sem vendas não há preço nem comissão real para calcular.' })
     : h('div', {},
         imposto,
+        h('div', { className: 'mlp-filtro-margem' }, seletorFaixaMargem()),
         busca,
         filtrados.length
           ? DataTable({
@@ -595,7 +634,10 @@ function blocoMargemMl(r) {
               ],
               rows: filtrados,
             })
-          : h('p', { className: 'mlp-sub' }, `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
+          : h('p', { className: 'mlp-sub' },
+              estado.ui.filtroMargem
+                ? `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`
+                : 'Nenhum produto nessa faixa de margem.'),
         h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
           r.completo
             ? `Todos os ${r.vendas.topItens.length} anúncios que venderam no período.`

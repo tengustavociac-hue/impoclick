@@ -17,7 +17,7 @@
  * Produtos/catálogo da Amazon (fora de anúncios) ficam de fora por enquanto —
  * a SP-API exige um fluxo assíncrono de relatório pra listar anúncios.
  */
-import { Card, Button, Alert, EmptyState, DataTable, Input, Select, Badge, h } from './design-system/components/index.js';
+import { Card, Button, Alert, EmptyState, DataTable, Input, Select, Badge, SegmentedControl, h } from './design-system/components/index.js';
 
 // 5 opções (7/15/30/60/90) — Select, não SegmentedControl, que é só até 4
 // opções (ver design-system/components/forms/SegmentedControl.js).
@@ -113,7 +113,7 @@ export const estado = {
   // parte porque desenhar() reconstrói o DOM inteiro a cada chamada (ex.: a
   // cada tecla salva um custo), o que resetaria qualquer <details open>
   // nativo pro estado fechado de novo.
-  ui: { custoAberto: false, anunciosAberto: false, filtroMargem: '' },
+  ui: { custoAberto: false, anunciosAberto: false, filtroMargem: '', faixaMargem: '' },
 };
 
 /** @param {string} path @param {number} [timeoutMs] @param {{ method?: string, body?: string }} [opts] */
@@ -498,9 +498,35 @@ function derivarItensMargem() {
 /** @returns {ItemMargem[]} */
 function itensMargemFiltrados() {
   const termo = estado.ui.filtroMargem.trim().toLowerCase();
-  if (!termo) return estado.margem.itens;
-  return estado.margem.itens.filter((it) =>
-    it.sku.toLowerCase().includes(termo) || (it.titulo || '').toLowerCase().includes(termo));
+  const limiar = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
+  return estado.margem.itens.filter((it) => {
+    if (termo && !(it.sku.toLowerCase().includes(termo) || (it.titulo || '').toLowerCase().includes(termo))) return false;
+    if (limiar != null) {
+      const c = contaMargemItem(it);
+      if (!c || c.lucroPct >= limiar) return false;
+    }
+    return true;
+  });
+}
+
+// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem
+// sem rolar a lista toda — mesmo recorte nos três painéis (ML, Amazon,
+// Shopee). Usa a margem FINAL (já com Ads, quando houver gasto rateado).
+const FAIXAS_MARGEM = /** @type {const} */ ([
+  { value: '', label: 'Todos' },
+  { value: '20', label: '< 20%' },
+  { value: '10', label: '< 10%' },
+  { value: 'prejuizo', label: 'Prejuízo' },
+]);
+/** @type {Record<string, number>} */
+const LIMIAR_FAIXA_MARGEM = { 20: 0.20, 10: 0.10, prejuizo: 0 };
+
+function seletorFaixaMargem() {
+  return SegmentedControl({
+    options: FAIXAS_MARGEM,
+    value: estado.ui.faixaMargem,
+    onChange: (v) => { estado.ui.faixaMargem = v; desenhar(); },
+  });
 }
 
 // Teto de rechamadas automáticas de buscarMargem() dentro de um só cálculo —
@@ -934,6 +960,20 @@ function acaoVisaoGeralAmazon() {
     avisoCarregandoAmazon(), seletorPeriodoAmazon());
 }
 
+// Barrinha de topo com o botão Atualizar, mesmo molde do painel do Mercado
+// Livre (ver topo em ml-painel.js) — pedido do usuário pra deixar os três
+// painéis com a mesma cara.
+function topoAmazon() {
+  const carregando = estado.margem.carregando;
+  return h('div', { className: 'amp-topo' },
+    h('div', {},
+      h('h2', { className: 'amp-h' }, 'Painel da Amazon'),
+      h('p', { className: 'amp-topo-sub' }, 'Quanto sobra líquido por produto, depois de taxa, imposto, custo e Ads.')),
+    h('div', { className: 'amp-acoes' },
+      Button({ variant: 'outline', iconLeft: 'refresh', children: carregando ? 'Atualizando…' : 'Atualizar',
+        disabled: carregando, on: { click: () => { buscarMargem(true); } } })));
+}
+
 // Card de topo: resumo em 3 números + lista ordenada (pior primeiro) com
 // barra colorida por produto — a resposta visual pra "estou perdendo
 // dinheiro?" sem precisar ler a tabela detalhada linha por linha.
@@ -1205,6 +1245,7 @@ function blocoMargem() {
                 `${m.pedidosAnalisados} pedido(s) analisado(s) nos ${rotuloJanelaMargem()}` + (m.pedidosComErro ? `, ${m.pedidosComErro} página(s) com erro` : '')
                 + (m.cortado ? ' — ainda falta processar pedidos do período; clique em "Continuar carregando" pra completar.' : '.')),
               imposto,
+              h('div', { className: 'amp-filtro-margem' }, seletorFaixaMargem()),
               // Pedido do usuário: achar um produto na lista só pelo SKU é fácil
               // de confundir quando dois códigos quase iguais (ex.: um com "_FBA2"
               // a mais) são o mesmo anúncio em canais diferentes — filtra por
@@ -1235,7 +1276,9 @@ function blocoMargem() {
                     rows: itensMargemFiltrados(),
                   })
                 : h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem', marginTop: '0.5rem' } },
-                    `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
+                    estado.ui.filtroMargem
+                      ? `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`
+                      : 'Nenhum produto nessa faixa de margem.'),
               m.itens.some((it) => estado.custos[CHAVE_CUSTO(it.sku)] != null) && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
                 '* ainda sem o gasto de Ads descontado (amostra de pedidos incompleta) — clique em "Continuar carregando pedidos".'),
               h('div', { style: { marginTop: '0.75rem', display: 'flex', gap: '0.5rem' } },
@@ -1261,7 +1304,7 @@ function blocoMargem() {
 }
 
 function tela() {
-  return h('div', { className: 'amp-grid' }, blocoSpApi(), blocoVisaoLiquida(), blocoAnuncios(), blocoMargem(), modalDetalheTaxa());
+  return h('div', { className: 'amp-grid' }, topoAmazon(), blocoSpApi(), blocoVisaoLiquida(), blocoAnuncios(), blocoMargem(), modalDetalheTaxa());
 }
 
 function desenhar() {
