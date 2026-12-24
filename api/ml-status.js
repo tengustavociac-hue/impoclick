@@ -378,6 +378,816 @@ const AMAZON_PROMO_TIPO_ROTULO = {
     BASKET_BUILDING: 'Compre e ganhe (cesta)',
 };
 
+// ── Devoluções e cancelamentos do Mercado Livre ──────────────────────
+//
+// Mora aqui, e não em ml-market.js, por dois motivos: o teto de 12 funções da
+// Vercel (nenhum arquivo novo em api/) e porque ml-market.js está sendo
+// mexido em paralelo — este bloco é autocontido e não encosta em nada de lá.
+//
+// Endpoints usados (todos conferidos na doc oficial em 24/12/2026):
+//   /post-purchase/v1/claims/search              lista as reclamações do vendedor
+//   /post-purchase/v2/claims/{id}/returns        detalhe da devolução
+//   /post-purchase/v1/claims/reasons/{reason}    texto legível do motivo
+//   /post-purchase/v1/returns/{id}/reviews       laudo da triagem do ML
+//   /orders/{id}                                 dinheiro: pago, estornado, comissão
+//   /shipments/{id}/costs                        custo do frete da devolução
+const ML_DEVOL_ORCAMENTO_MS = 35000;
+const ML_DEVOL_LIMITE_PAGINA = 50; // doc: limit máx 100, default 30
+const ML_DEVOL_CONCORRENCIA = 4;   // o ML limita rajada; 4 em paralelo é conservador
+
+// A doc é explícita: data em range PRECISA de milissegundos, senão HTTP 400.
+// `toISOString()` já devolve .000Z, então basta não reformatar.
+/** @param {Date} d */
+const isoMlComMs = (d) => d.toISOString();
+
+/** Roda `tarefa` sobre `itens` com concorrência limitada, respeitando um prazo. */
+async function emLotes(itens, tarefa, limite, prazoFim) {
+    const saida = Array.from({ length: itens.length }, () => null);
+    let proximo = 0;
+    let estourou = false;
+    const trabalhador = async () => {
+        for (;;) {
+            const i = proximo++;
+            if (i >= itens.length) return;
+            if (Date.now() > prazoFim) { estourou = true; return; }
+            try {
+                saida[i] = await tarefa(itens[i]);
+            } catch (e) {
+                saida[i] = null;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limite, itens.length) }, trabalhador));
+    return { saida, estourou };
+}
+
+/** GET no ML que devolve o JSON ou null (sem derrubar a varredura inteira). */
+async function jsonMlOuNulo(userId, caminho, rotulo) {
+    try {
+        const resp = await mlFetch(userId, caminho);
+        if (!resp.ok) {
+            console.log(`[ml-diag] ${rotulo} ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+            return null;
+        }
+        return await resp.json();
+    } catch (e) {
+        console.log(`[ml-diag] ${rotulo} falhou: ${e.message}`);
+        return null;
+    }
+}
+
+// O ML não é consistente aqui: a lista de campos da doc diz type "return",
+// mas o exemplo de resposta da mesma página mostra "returns". Aceitar os dois
+// é o que impede a tela de ficar vazia por causa de um "s".
+const ML_TIPOS_DEVOLUCAO = new Set(['return', 'returns']);
+const ML_TIPOS_CANCELAMENTO = new Set(['cancel_sale', 'cancel_purchase', 'ml_case']);
+
+/** @param {any} c */
+function claimEhDevolucao(c) {
+    if (ML_TIPOS_DEVOLUCAO.has(c.type)) return true;
+    return Array.isArray(c.related_entities) && c.related_entities.includes('return');
+}
+
+async function handleMlDevolucoes(req, res, userId) {
+    const dias = Math.min(Math.max(Number(req.query.dias) || 30, 1), 180);
+    const offset = Math.max(Number(req.query.offset) || 0, 0);
+    // A doc trava offset + limit < 10000.
+    if (offset + ML_DEVOL_LIMITE_PAGINA >= 10000) {
+        return res.status(400).json({ error: 'Período longo demais para paginar no Mercado Livre (limite de 10 mil reclamações).' });
+    }
+
+    const { data: perfil } = await supabaseAdmin.from('profiles').select('ml_user_id').eq('id', userId).maybeSingle();
+    const mlUserId = perfil && perfil.ml_user_id;
+    if (!mlUserId) return res.status(400).json({ error: 'Conta do Mercado Livre não conectada.' });
+
+    const ate = new Date(Date.now() - 60000);
+    const de = new Date(Date.now() - dias * 86400000);
+    const prazoFim = Date.now() + ML_DEVOL_ORCAMENTO_MS;
+
+    // A busca do ML exige pelo menos um filtro "de verdade" e é chata sobre
+    // quais contam. Mandar só players.user_id + players.role (que a doc
+    // recomenda como base) foi recusado ao vivo com:
+    //   400 bad_request_error / atLeastOneFilterProvided
+    // A consulta que a própria doc marca como CORRETA inclui `status`, que é
+    // filtro indiscutível — então é por status que se busca. São só dois
+    // valores (opened/closed) e os dois importam: a reclamação FECHADA é
+    // justamente a que já teve desfecho, que é o que esta tela confere.
+    //
+    // O `range` de data vai junto, mas numa segunda tentativa sem ele se o ML
+    // reclamar: melhor trazer o período inteiro e filtrar aqui do que deixar
+    // a tela vazia por causa de um parâmetro que o ML mudou de ideia sobre.
+    const deMs = de.getTime();
+    const ateMs = ate.getTime();
+
+    /** @returns {Promise<{ claims: any[], total: number } | { erro: string, status: number }>} */
+    const buscarPorStatus = async (statusClaim) => {
+        const base = {
+            'players.user_id': String(mlUserId),
+            'players.role': 'respondent',
+            status: statusClaim,
+            limit: String(ML_DEVOL_LIMITE_PAGINA),
+            offset: String(offset),
+            sort: 'date_created:desc',
+        };
+        const comRange = new URLSearchParams({ ...base, range: `date_created:after:${isoMlComMs(de)},before:${isoMlComMs(ate)}` });
+        const semRange = new URLSearchParams(base);
+
+        for (const [variante, qs] of [['com range', comRange], ['sem range', semRange]]) {
+            const resp = await mlFetch(userId, `/post-purchase/v1/claims/search?${qs.toString()}`);
+            if (resp.ok) {
+                const d = await resp.json();
+                const lista = d.data || [];
+                // Sem range, o corte de data é nosso. Com range, isto é inócuo.
+                const noPeriodo = lista.filter((c) => {
+                    const t = c.date_created ? new Date(c.date_created).getTime() : null;
+                    return t == null || (t >= deMs && t <= ateMs);
+                });
+                console.log(`[ml-diag] claims/search ${statusClaim} (${variante}) ok: ${lista.length} vieram, ${noPeriodo.length} no período`);
+                return { claims: noPeriodo, total: Number(d.paging && d.paging.total) || lista.length };
+            }
+            const texto = await resp.text();
+            console.log(`[ml-diag] claims/search ${statusClaim} (${variante}) ${resp.status}: ${texto.slice(0, 300)}`);
+            if (resp.status === 403) return { erro: 'O Mercado Livre recusou o acesso às reclamações (403). O aplicativo precisa da permissão de pós-venda (tópico "Post Purchase") habilitada em Minhas aplicações, em developers.mercadolivre.com.br.', status: 403 };
+            // Só vale tentar de novo quando o problema é o filtro; o resto
+            // (token, permissão) não melhora tirando o range.
+            if (!/atLeastOneFilterProvided|invalid_query|invalid_params/i.test(texto)) {
+                return { erro: `O Mercado Livre recusou a busca de reclamações: ${texto}`, status: resp.status };
+            }
+        }
+        return { erro: 'O Mercado Livre recusou a busca de reclamações mesmo sem filtro de data. Isso costuma ser permissão de pós-venda faltando no aplicativo.', status: 400 };
+    };
+
+    const [abertas, fechadas] = await Promise.all([buscarPorStatus('opened'), buscarPorStatus('closed')]);
+    // Só falha de verdade se as DUAS falharem: uma metade é melhor que nada,
+    // e a tela avisa quando veio incompleta.
+    if ('erro' in abertas && 'erro' in fechadas) {
+        return res.status(abertas.status).json({ error: abertas.erro });
+    }
+    const claims = [
+        ...('claims' in abertas ? abertas.claims : []),
+        ...('claims' in fechadas ? fechadas.claims : []),
+    ].sort((a, b) => String(b.date_created || '').localeCompare(String(a.date_created || '')));
+    const totalGeral = ('total' in abertas ? abertas.total : 0) + ('total' in fechadas ? fechadas.total : 0);
+    const paging = { total: totalGeral };
+    const metadeFalhou = ('erro' in abertas) || ('erro' in fechadas);
+
+    const devolucoes = claims.filter(claimEhDevolucao);
+    const cancelamentos = claims.filter((c) => ML_TIPOS_CANCELAMENTO.has(c.type));
+
+    // Detalhe da devolução: status do dinheiro, quantidades e envios.
+    const r1 = await emLotes(devolucoes, async (c) =>
+        await jsonMlOuNulo(userId, `/post-purchase/v2/claims/${c.id}/returns`, `returns ${c.id}`),
+        ML_DEVOL_CONCORRENCIA, prazoFim);
+    const retornoPorClaim = new Map();
+    devolucoes.forEach((c, i) => { if (r1.saida[i]) retornoPorClaim.set(c.id, r1.saida[i]); });
+
+    // Pedido: é de onde sai o dinheiro de verdade (pago, estornado, comissão).
+    const idsPedido = [...new Set(claims
+        .filter((c) => c.resource === 'order' && c.resource_id)
+        .map((c) => String(c.resource_id)))];
+    const r2 = await emLotes(idsPedido, async (id) =>
+        await jsonMlOuNulo(userId, `/orders/${id}`, `order ${id}`),
+        ML_DEVOL_CONCORRENCIA, prazoFim);
+    const pedidoPorId = new Map();
+    idsPedido.forEach((id, i) => { if (r2.saida[i]) pedidoPorId.set(id, r2.saida[i]); });
+
+    // Motivo legível. Vários claims compartilham o mesmo reason_id, então a
+    // consulta é por motivo DISTINTO — não por claim.
+    const motivos = [...new Set(claims.map((c) => c.reason_id).filter(Boolean))];
+    const r3 = await emLotes(motivos, async (rid) =>
+        await jsonMlOuNulo(userId, `/post-purchase/v1/claims/reasons/${encodeURIComponent(rid)}`, `reason ${rid}`),
+        ML_DEVOL_CONCORRENCIA, prazoFim);
+    const motivoPorId = new Map();
+    motivos.forEach((rid, i) => { if (r3.saida[i]) motivoPorId.set(rid, r3.saida[i]); });
+
+    const montar = (c) => {
+        const ret = retornoPorClaim.get(c.id) || null;
+        const pedido = c.resource === 'order' ? (pedidoPorId.get(String(c.resource_id)) || null) : null;
+        const motivo = motivoPorId.get(c.reason_id) || null;
+
+        // Dinheiro: tudo do pedido, que é a fonte que o ML liquida de fato.
+        let pago = null, estornado = null, comissao = null, moeda = null, frete = null;
+        if (pedido) {
+            moeda = pedido.currency_id || null;
+            for (const pg of pedido.payments || []) {
+                pago = (pago || 0) + (Number(pg.total_paid_amount) || 0);
+                estornado = (estornado || 0) + (Number(pg.transaction_amount_refunded) || 0);
+                comissao = (comissao || 0) + (Number(pg.marketplace_fee) || 0);
+                frete = (frete || 0) + (Number(pg.shipping_cost) || 0);
+            }
+            // sale_fee por linha serve de reserva quando o pagamento não traz
+            // marketplace_fee (acontece em pedido ainda não liquidado).
+            if (!comissao) {
+                comissao = (pedido.order_items || []).reduce(
+                    (soma, l) => soma + (Number(l.sale_fee) || 0) * (Number(l.quantity) || 1), 0) || null;
+            }
+        }
+
+        const itens = (pedido && pedido.order_items || []).map((l) => ({
+            id: l.item && l.item.id,
+            titulo: l.item && l.item.title,
+            sku: (l.item && (l.item.seller_sku || l.item.seller_custom_field)) || null,
+            quantidade: Number(l.quantity) || 1,
+            precoUnit: Number(l.unit_price) || null,
+            comissaoLinha: Number(l.sale_fee) || null,
+        }));
+
+        return {
+            claimId: c.id,
+            pedidoId: c.resource === 'order' ? String(c.resource_id) : null,
+            tipo: c.type,
+            etapa: c.stage,
+            status: c.status,
+            abertaEm: c.date_created || null,
+            atualizadaEm: c.last_updated || null,
+            parcial: c.quantity_type === 'partial',
+            quantidadeReclamada: Number(c.claimed_quantity) || null,
+            motivoId: c.reason_id || null,
+            motivoTexto: motivo ? (motivo.detail || motivo.name || null) : null,
+            motivoTipo: motivo && motivo.settings && Array.isArray(motivo.settings.rules_engine_triage)
+                ? motivo.settings.rules_engine_triage[0] : null,
+            resolucao: c.resolution ? {
+                razao: c.resolution.reason || null,
+                beneficiado: Array.isArray(c.resolution.benefited) ? c.resolution.benefited : [],
+                fechadaPor: c.resolution.closed_by || null,
+                cobertura: !!c.resolution.applied_coverage,
+                data: c.resolution.date_created || null,
+            } : null,
+            devolucao: ret ? {
+                id: ret.id,
+                status: ret.status || null,
+                statusDinheiro: ret.status_money || null,
+                subtipo: ret.subtype || null,
+                reembolsaQuando: ret.refund_at || null,
+                criadaEm: ret.date_created || null,
+                fechadaEm: ret.date_closed || null,
+                revisaoIntermediaria: !!ret.intermediate_check,
+                temLaudo: Array.isArray(ret.related_entities) && ret.related_entities.includes('reviews'),
+                quantidades: (ret.orders || []).map((o) => ({
+                    pedido: String(o.order_id), item: o.item_id,
+                    total: Number(o.total_quantity) || null,
+                    devolvida: Number(o.return_quantity) || null,
+                    contexto: o.context_type || null,
+                })),
+                envios: (ret.shipments || []).map((e) => ({
+                    id: e.shipment_id, status: e.status || null, tipo: e.type || null,
+                    destino: (e.destination && e.destination.name) || null,
+                })),
+            } : null,
+            dinheiro: { pago, estornado, comissao, frete, moeda },
+            itens,
+        };
+    };
+
+    res.json({
+        periodo: { dias, de: isoMlComMs(de), ate: isoMlComMs(ate) },
+        devolucoes: devolucoes.map(montar),
+        cancelamentos: cancelamentos.map(montar),
+        totalReclamacoes: Number(paging.total) || claims.length,
+        offset,
+        limite: ML_DEVOL_LIMITE_PAGINA,
+        temMais: (Number(paging.total) || 0) > offset + claims.length,
+        // `incompleto` avisa que o orçamento de tempo acabou antes de
+        // enriquecer tudo: a lista veio, mas alguns detalhes estão nulos. É
+        // diferente de "não existe" e a tela precisa saber distinguir.
+        incompleto: r1.estourou || r2.estourou || r3.estourou || metadeFalhou,
+    });
+}
+
+// Custo do frete da devolução e laudo da triagem: duas chamadas a mais por
+// devolução, caras demais pra lista inteira. Ficam sob demanda, no detalhe.
+async function handleMlDevolucaoDetalhe(req, res, userId) {
+    const claimId = String(req.query.claimId || '').trim();
+    if (!claimId) return res.status(400).json({ error: 'claimId não informado.' });
+
+    const ret = await jsonMlOuNulo(userId, `/post-purchase/v2/claims/${encodeURIComponent(claimId)}/returns`, `returns ${claimId}`);
+    const enviosIds = ret ? (ret.shipments || []).map((e) => e.shipment_id).filter(Boolean) : [];
+    const prazoFim = Date.now() + 20000;
+
+    const rc = await emLotes(enviosIds, async (id) =>
+        await jsonMlOuNulo(userId, `/shipments/${id}/costs`, `costs ${id}`),
+        ML_DEVOL_CONCORRENCIA, prazoFim);
+
+    const custos = [];
+    enviosIds.forEach((id, i) => {
+        const c = rc.saida[i];
+        if (!c) return;
+        const env = (ret.shipments || []).find((e) => e.shipment_id === id) || {};
+        // gross_amount é o custo cheio; receiver/sender dizem quanto cada
+        // lado banca. É daqui que sai "quem pagou o frete da volta".
+        custos.push({
+            envio: id,
+            tipo: env.type || null,
+            destino: (env.destination && env.destination.name) || null,
+            bruto: Number(c.gross_amount) || 0,
+            vendedor: c.senders ? c.senders.reduce((s, x) => s + (Number(x.cost) || 0), 0)
+                : (c.sender ? Number(c.sender.cost) || 0 : null),
+            comprador: c.receiver ? Number(c.receiver.cost) || 0 : null,
+        });
+    });
+
+    let laudo = null;
+    if (ret && ret.id && Array.isArray(ret.related_entities) && ret.related_entities.includes('reviews')) {
+        const rev = await jsonMlOuNulo(userId, `/post-purchase/v1/returns/${ret.id}/reviews`, `reviews ${ret.id}`);
+        if (rev && Array.isArray(rev.reviews)) {
+            laudo = rev.reviews.flatMap((r) => (r.resource_reviews || []).map((d) => ({
+                metodo: r.method || null,
+                etapa: d.stage || null,
+                status: d.status || null,
+                condicaoProduto: d.product_condition || null,
+                destinoProduto: d.product_destination || null,
+                motivo: d.reason_id || null,
+                beneficiado: d.benefited || null,
+                statusVendedor: d.seller_status || null,
+                faltando: Number(d.missing_quantity) || 0,
+            })));
+        }
+    }
+
+    const historico = await jsonMlOuNulo(userId, `/post-purchase/v1/claims/${encodeURIComponent(claimId)}/actions-history`, `history ${claimId}`);
+    const reputacao = await jsonMlOuNulo(userId, `/post-purchase/v1/claims/${encodeURIComponent(claimId)}/affects-reputation`, `reputacao ${claimId}`);
+
+    res.json({
+        claimId,
+        custosFrete: custos,
+        laudo,
+        historico: Array.isArray(historico) ? historico.map((h) => ({
+            acao: h.action_name, quem: h.player_role, etapa: h.claim_stage,
+            status: h.claim_status, data: h.date_created,
+        })) : null,
+        reputacao: reputacao ? {
+            afeta: reputacao.affects_reputation || null,
+            temIncentivo: !!reputacao.has_incentive,
+            prazo: reputacao.due_date || null,
+        } : null,
+    });
+}
+
+async function tratarMlDevolucoes(req, res) {
+    const userId = await requireAccess(req, res);
+    if (!userId) return;
+    try {
+        if (req.query.action === 'detalhe') return await handleMlDevolucaoDetalhe(req, res, userId);
+        return await handleMlDevolucoes(req, res, userId);
+    } catch (err) {
+        console.error('[ml-diag] devoluções:', err);
+        return res.status(500).json({ error: err.message });
+    }
+}
+
+// ── Devoluções e cancelamentos da Amazon ─────────────────────────────
+//
+// O objetivo aqui não é só listar o que voltou: é CONFERIR se a Amazon
+// descontou certo. Toda a conta sai dos eventos financeiros da própria
+// Amazon, comparando a venda original contra o estorno dela.
+//
+// Por que comparar em vez de aplicar uma tabela de taxas: ChargeType e
+// FeeType são string livre na SP-API (conferido no schema oficial
+// financesV0.json — nenhum dos dois tem enum), então não dá pra cravar que a
+// comissão se chama "Commission" neste marketplace. O que o schema garante é
+// a ESTRUTURA: `ItemFeeList` é o que foi cobrado na venda e
+// `ItemFeeAdjustmentList` é o que voltou no estorno, qualquer que seja o nome
+// da tarifa. A conferência compara os dois por nome de tarifa, sem precisar
+// conhecer os nomes de antemão — tarifa nova da Amazon entra sozinha.
+const AMAZON_DEVOL_ORCAMENTO_MS = 35000;
+
+// Soma uma lista de ChargeComponent/FeeComponent por tipo, em valor absoluto.
+// Absoluto de propósito: o sinal na SP-API varia por tipo de evento e o schema
+// não documenta a convenção (conferido). Quem diz a direção é a LISTA de onde
+// o valor veio, não o sinal — `*List` é cobrança da venda, `*AdjustmentList` é
+// ajuste do estorno. Guarda o sinal bruto à parte só pra diagnóstico.
+/** @param {any[]} lista @param {'ChargeType'|'FeeType'} campoTipo @param {'ChargeAmount'|'FeeAmount'} campoValor */
+function somarPorTipoAmazon(lista, campoTipo, campoValor) {
+    const porTipo = {};
+    let total = 0;
+    let negativos = 0;
+    let moeda = null;
+    for (const c of lista || []) {
+        const valorObj = c && c[campoValor];
+        if (!valorObj || typeof valorObj.CurrencyAmount === 'undefined') continue;
+        const bruto = Number(valorObj.CurrencyAmount) || 0;
+        if (bruto === 0) continue;
+        if (bruto < 0) negativos++;
+        const tipo = (c && c[campoTipo]) || 'Outra';
+        const v = Math.abs(bruto);
+        porTipo[tipo] = (porTipo[tipo] || 0) + v;
+        total += v;
+        moeda = moeda || valorObj.CurrencyCode || null;
+    }
+    return { porTipo, total, negativos, moeda };
+}
+
+// ChargeType que representam o que o COMPRADOR pagou de produto, separado de
+// frete e imposto — mesma distinção que handleAmazonMargem já faz com
+// "Principal". Os nomes vêm da própria resposta; o que não for reconhecido
+// cai em `outros` e aparece na tela com o nome cru, em vez de sumir da conta.
+const AMAZON_CHARGE_FRETE = new Set(['ShippingCharge', 'ShippingChargeback']);
+const AMAZON_CHARGE_IMPOSTO = new Set(['Tax', 'ShippingTax', 'GiftwrapTax', 'MarketplaceFacilitatorTax-Principal', 'MarketplaceFacilitatorTax-Shipping']);
+
+/** Reparte as cobranças de um item em principal / frete / imposto / outros. */
+function repartirCobrancasAmazon(lista) {
+    const r = { principal: 0, frete: 0, imposto: 0, outros: {}, moeda: null };
+    for (const c of lista || []) {
+        const valorObj = c && c.ChargeAmount;
+        if (!valorObj || typeof valorObj.CurrencyAmount === 'undefined') continue;
+        const v = Math.abs(Number(valorObj.CurrencyAmount) || 0);
+        if (v === 0) continue;
+        r.moeda = r.moeda || valorObj.CurrencyCode || null;
+        const tipo = c.ChargeType || 'Outra';
+        if (tipo === 'Principal') r.principal += v;
+        else if (AMAZON_CHARGE_FRETE.has(tipo)) r.frete += v;
+        else if (AMAZON_CHARGE_IMPOSTO.has(tipo)) r.imposto += v;
+        else r.outros[tipo] = (r.outros[tipo] || 0) + v;
+    }
+    return r;
+}
+
+/** Estrutura vazia de um lado (venda ou estorno) de um pedido. */
+function ladoVazioAmazon() {
+    return { principal: 0, frete: 0, imposto: 0, outros: {}, taxas: {}, taxaTotal: 0, unidades: 0, itens: {} };
+}
+
+/** Acumula um ShipmentEvent (venda OU estorno — a mesma forma serve aos dois). */
+function acumularEventoAmazon(alvo, evento, sufixoLista) {
+    const itens = evento[sufixoLista === 'Adjustment' ? 'ShipmentItemAdjustmentList' : 'ShipmentItemList'] || [];
+    for (const item of itens) {
+        const sku = item.SellerSKU || '(sem SKU)';
+        const cobrancas = repartirCobrancasAmazon(item[sufixoLista === 'Adjustment' ? 'ItemChargeAdjustmentList' : 'ItemChargeList']);
+        const taxas = somarPorTipoAmazon(item[sufixoLista === 'Adjustment' ? 'ItemFeeAdjustmentList' : 'ItemFeeList'], 'FeeType', 'FeeAmount');
+        // QuantityShipped no estorno é a quantidade DEVOLVIDA (mesmo campo,
+        // outro evento). Pode vir ausente: 1 é o palpite conservador, e a tela
+        // mostra o valor em R$, que não depende dele.
+        const qtd = Number(item.QuantityShipped) || 1;
+
+        alvo.principal += cobrancas.principal;
+        alvo.frete += cobrancas.frete;
+        alvo.imposto += cobrancas.imposto;
+        for (const [t, v] of Object.entries(cobrancas.outros)) alvo.outros[t] = (alvo.outros[t] || 0) + v;
+        for (const [t, v] of Object.entries(taxas.porTipo)) alvo.taxas[t] = (alvo.taxas[t] || 0) + v;
+        alvo.taxaTotal += taxas.total;
+        alvo.unidades += qtd;
+        if (!alvo.itens[sku]) alvo.itens[sku] = { sku, unidades: 0, principal: 0 };
+        alvo.itens[sku].unidades += qtd;
+        alvo.itens[sku].principal += cobrancas.principal;
+        alvo.moeda = alvo.moeda || cobrancas.moeda || taxas.moeda || null;
+    }
+    // Taxas de nível de pedido (frete cobrado do vendedor, etc.) também contam
+    // — ignorá-las subestimaria o que a Amazon reteve.
+    const taxasPedido = somarPorTipoAmazon(
+        [...(evento[sufixoLista === 'Adjustment' ? 'ShipmentFeeAdjustmentList' : 'ShipmentFeeList'] || []),
+         ...(evento[sufixoLista === 'Adjustment' ? 'OrderFeeAdjustmentList' : 'OrderFeeList'] || [])],
+        'FeeType', 'FeeAmount');
+    for (const [t, v] of Object.entries(taxasPedido.porTipo)) alvo.taxas[t] = (alvo.taxas[t] || 0) + v;
+    alvo.taxaTotal += taxasPedido.total;
+    return taxasPedido.negativos;
+}
+
+async function handleAmazonDevolucoes(req, res, userId) {
+    let nextToken = req.query.nextToken ? String(req.query.nextToken) : null;
+    const primeiroToken = nextToken;
+    const dias = Math.min(Math.max(Number(req.query.dias) || 30, 1), 180);
+    const postedAfter = req.query.createdAfter || new Date(Date.now() - dias * 86400000).toISOString();
+
+    /** @type {Record<string, any>} */
+    const pedidos = {};
+    const pedido = (id) => {
+        if (!pedidos[id]) {
+            pedidos[id] = {
+                pedido: id, dataVenda: null, dataEstorno: null, moeda: null,
+                venda: ladoVazioAmazon(), estorno: ladoVazioAmazon(),
+                ajustes: [], taxasServico: [],
+            };
+        }
+        return pedidos[id];
+    };
+
+    let paginas = 0;
+    let paginasComErro = 0;
+    let cortadoPorTempo = false;
+    let sinaisNegativos = 0;
+    let exemploEstorno = null;
+    const inicio = Date.now();
+
+    do {
+        if (Date.now() - inicio > AMAZON_DEVOL_ORCAMENTO_MS) { cortadoPorTempo = true; break; }
+        const params = new URLSearchParams({ MaxResultsPerPage: String(AMAZON_MARGEM_RESULTADOS_POR_PAGINA) });
+        if (nextToken) {
+            params.set('NextToken', nextToken);
+        } else {
+            params.set('PostedAfter', postedAfter);
+            params.set('PostedBefore', new Date(Date.now() - 2 * 60000).toISOString());
+        }
+
+        let resp = await amazonFetch(userId, `/finances/v0/financialEvents?${params.toString()}`);
+        if (resp.status === 429) {
+            await esperar(AMAZON_MARGEM_PAUSA_MS);
+            resp = await amazonFetch(userId, `/finances/v0/financialEvents?${params.toString()}`);
+        }
+        if (!resp.ok) {
+            if (nextToken === primeiroToken) return res.status(resp.status).json({ error: await resp.text() });
+            paginasComErro++;
+            break;
+        }
+        paginas++;
+
+        const data = await resp.json();
+        const ev = (data.payload && data.payload.FinancialEvents) || {};
+
+        // Venda original: precisa dela pra saber o que a Amazon tinha cobrado,
+        // que é a base da conferência. Sem isso dá pra ver o estorno mas não
+        // dá pra dizer se ele está certo.
+        for (const e of ev.ShipmentEventList || []) {
+            if (!e.AmazonOrderId) continue;
+            const p = pedido(e.AmazonOrderId);
+            p.dataVenda = p.dataVenda || e.PostedDate || null;
+            sinaisNegativos += acumularEventoAmazon(p.venda, e, 'List');
+            p.moeda = p.moeda || p.venda.moeda;
+        }
+
+        for (const e of ev.RefundEventList || []) {
+            if (!e.AmazonOrderId) continue;
+            const p = pedido(e.AmazonOrderId);
+            p.dataEstorno = e.PostedDate || p.dataEstorno;
+            sinaisNegativos += acumularEventoAmazon(p.estorno, e, 'Adjustment');
+            p.moeda = p.moeda || p.estorno.moeda;
+            // Primeiro estorno vira amostra no log: é a única forma de
+            // conferir a convenção de sinal, que o schema não documenta.
+            if (!exemploEstorno) exemploEstorno = JSON.stringify(e).slice(0, 700);
+        }
+
+        // Reembolsos da Amazon (item perdido/danificado, estorno de frete) —
+        // é por aqui que entra dinheiro de volta que NÃO é estorno de venda.
+        for (const e of ev.AdjustmentEventList || []) {
+            const tipo = e.AdjustmentType || 'Outro';
+            const valor = Math.abs(Number(e.AdjustmentAmount && e.AdjustmentAmount.CurrencyAmount) || 0);
+            if (valor === 0) continue;
+            const moeda = (e.AdjustmentAmount && e.AdjustmentAmount.CurrencyCode) || null;
+            // AdjustmentEvent não tem AmazonOrderId: o pedido, quando existe,
+            // vem nos itens. Sem pedido, entra na lista solta (ainda conta no
+            // total — ignorar escondia dinheiro que entrou ou saiu).
+            const idsItens = [...new Set((e.AdjustmentItemList || []).map((i) => i.SellerSKU).filter(Boolean))];
+            const registro = { tipo, valor, moeda, data: e.PostedDate || null, skus: idsItens, sinal: Number(e.AdjustmentAmount && e.AdjustmentAmount.CurrencyAmount) || 0 };
+            (pedidos.__soltos || (pedidos.__soltos = { pedido: '__soltos', ajustes: [], taxasServico: [] })).ajustes.push(registro);
+        }
+
+        for (const e of ev.ServiceFeeEventList || []) {
+            const taxas = somarPorTipoAmazon(e.FeeList, 'FeeType', 'FeeAmount');
+            if (taxas.total === 0) continue;
+            const registro = { motivo: e.FeeReason || null, descricao: e.FeeDescription || null, sku: e.SellerSKU || null, porTipo: taxas.porTipo, total: taxas.total, moeda: taxas.moeda };
+            if (e.AmazonOrderId) pedido(e.AmazonOrderId).taxasServico.push(registro);
+            else (pedidos.__soltos || (pedidos.__soltos = { pedido: '__soltos', ajustes: [], taxasServico: [] })).taxasServico.push(registro);
+        }
+
+        nextToken = (data.payload && data.payload.NextToken) || null;
+        if (nextToken) await esperar(AMAZON_MARGEM_PAUSA_MS);
+    } while (nextToken);
+
+    if (exemploEstorno) console.log(`[amazon-diag] exemplo de RefundEvent: ${exemploEstorno}`);
+    if (sinaisNegativos) console.log(`[amazon-diag] ${sinaisNegativos} componente(s) de tarifa vieram negativos nesta varredura`);
+
+    const soltos = pedidos.__soltos || null;
+    delete pedidos.__soltos;
+
+    // Só volta quem teve estorno: pedido sem estorno nenhum é venda normal e
+    // não tem o que conferir aqui. A venda original dele continua tendo sido
+    // lida (é o lado esquerdo da comparação de quem TEVE estorno).
+    const comEstorno = Object.values(pedidos).filter((p) => p.estorno.principal > 0 || p.estorno.taxaTotal > 0 || p.estorno.frete > 0);
+
+    res.json({
+        periodo: { dias, de: postedAfter },
+        pedidos: comEstorno,
+        soltos,
+        paginas,
+        paginasComErro,
+        nextToken: cortadoPorTempo ? nextToken : null,
+        cortado: cortadoPorTempo && !!nextToken,
+    });
+}
+
+// Cancelamentos vêm da Orders API, não do Finances: pedido cancelado antes do
+// envio normalmente não gera evento financeiro nenhum (nada foi cobrado nem
+// estornado). Separar os dois é o ponto — misturar cancelamento com devolução
+// infla a "perda" com pedido que nunca movimentou dinheiro.
+async function handleAmazonCancelamentos(req, res, userId) {
+    const dias = Math.min(Math.max(Number(req.query.dias) || 30, 1), 180);
+    const params = new URLSearchParams({
+        MarketplaceIds: AMAZON_MARKETPLACE_ID,
+        OrderStatuses: 'Canceled',
+        CreatedAfter: req.query.createdAfter || new Date(Date.now() - dias * 86400000).toISOString(),
+        MaxResultsPerPage: '100',
+    });
+    if (req.query.nextToken) {
+        // Com NextToken a Orders API exige que os outros filtros NÃO venham
+        // junto (400 CONFLICT) — só o token e o marketplace.
+        params.delete('OrderStatuses');
+        params.delete('CreatedAfter');
+        params.delete('MaxResultsPerPage');
+        params.set('NextToken', String(req.query.nextToken));
+    }
+
+    let resp = await amazonFetch(userId, `/orders/v0/orders?${params.toString()}`);
+    if (resp.status === 429) {
+        await esperar(AMAZON_MARGEM_PAUSA_MS);
+        resp = await amazonFetch(userId, `/orders/v0/orders?${params.toString()}`);
+    }
+    if (!resp.ok) return res.status(resp.status).json({ error: await resp.text() });
+    const data = await resp.json();
+    const payload = data.payload || {};
+    const pedidos = (payload.Orders || []).map((o) => ({
+        pedido: o.AmazonOrderId,
+        data: o.PurchaseDate || null,
+        canal: o.FulfillmentChannel || null,
+        itens: Number(o.NumberOfItemsUnshipped || 0) + Number(o.NumberOfItemsShipped || 0),
+        total: o.OrderTotal ? Math.abs(Number(o.OrderTotal.Amount) || 0) : null,
+        moeda: o.OrderTotal ? o.OrderTotal.CurrencyCode : null,
+        statusEnvio: o.OrderStatus || null,
+    }));
+    res.json({ pedidos, nextToken: payload.NextToken || null, periodo: { dias } });
+}
+
+// O motivo da devolução e QUEM PAGA O FRETE DA VOLTA não existem no Finances
+// API — só no relatório de devoluções, que é assíncrono (pede, espera a
+// Amazon gerar, baixa). Mesmo fluxo do relatório de catálogo logo abaixo.
+//
+// São dois relatórios diferentes e a Amazon não os mistura (texto da própria
+// doc: os relatórios MFN "do not include: FBA returns"):
+//   fba -> GET_FBA_FULFILLMENT_CUSTOMER_RETURNS_DATA  (TSV, colunas hífen)
+//   mfn -> GET_FLAT_FILE_RETURNS_DATA_BY_RETURN_DATE  (TSV, colunas por extenso)
+// Quem vende pelos dois canais precisa dos dois; por isso o tipo é parâmetro
+// e o estado de cada um fica guardado em separado.
+const AMAZON_RELATORIOS_DEVOLUCAO = {
+    fba: { reportType: 'GET_FBA_FULFILLMENT_CUSTOMER_RETURNS_DATA', rotulo: 'devoluções FBA' },
+    mfn: { reportType: 'GET_FLAT_FILE_RETURNS_DATA_BY_RETURN_DATE', rotulo: 'devoluções enviadas por você' },
+};
+
+// Lê um TSV aceitando as duas grafias de cabeçalho. Procura por lista de
+// nomes possíveis em vez de um nome só: a coluna do FBA é `order-id` e a do
+// MFN é `Order ID`, e um relatório novo da Amazon pode trocar a grafia sem
+// aviso. Coluna que não existir vira null, e o resto da linha continua válido.
+function lerTsvDevolucoes(texto, tipo) {
+    const linhas = texto.split('\n').filter((l) => l.trim());
+    if (!linhas.length) return [];
+    const cab = linhas[0].split('\t').map((c) => c.trim().toLowerCase());
+    /** @param {string[]} nomes */
+    const col = (nomes) => {
+        for (const n of nomes) {
+            const i = cab.indexOf(n.toLowerCase());
+            if (i !== -1) return i;
+        }
+        return -1;
+    };
+    const iPedido = col(['order-id', 'order id']);
+    const iData = col(['return-date', 'return request date', 'return-request-date']);
+    const iSku = col(['sku', 'merchant sku', 'merchant-sku']);
+    const iAsin = col(['asin']);
+    const iNome = col(['product-name', 'item name', 'item-name']);
+    const iQtd = col(['quantity', 'return quantity', 'return-quantity']);
+    const iMotivo = col(['reason', 'return reason', 'return-reason']);
+    const iEstado = col(['detailed-disposition', 'resolution']);
+    const iStatus = col(['status', 'return request status']);
+    const iComentario = col(['customer-comments', 'customer comments']);
+    const iFretePagoPor = col(['label to be paid by', 'label-to-be-paid-by']);
+    const iFreteCusto = col(['label cost', 'label-cost']);
+    const iReembolsado = col(['refunded amount', 'refunded-amount']);
+    const iNaPolitica = col(['in policy', 'in-policy']);
+    const iSafetValor = col(['safet claim reimbursement amount']);
+
+    if (iPedido === -1) {
+        throw new Error(`O relatório de ${AMAZON_RELATORIOS_DEVOLUCAO[tipo].rotulo} veio sem coluna de pedido (colunas recebidas: ${linhas[0].trim()}).`);
+    }
+
+    const itens = [];
+    for (let i = 1; i < linhas.length; i++) {
+        const c = linhas[i].split('\t');
+        const pegar = (idx) => (idx === -1 ? null : ((c[idx] || '').trim() || null));
+        const numero = (idx) => {
+            const v = pegar(idx);
+            if (v == null) return null;
+            // Relatório da Amazon em pt-BR troca o separador decimal.
+            const n = Number(v.replace(/\./g, '').replace(',', '.'));
+            return Number.isFinite(n) ? n : null;
+        };
+        const pedidoId = pegar(iPedido);
+        if (!pedidoId) continue;
+        itens.push({
+            canal: tipo,
+            pedido: pedidoId,
+            data: pegar(iData),
+            sku: pegar(iSku),
+            asin: pegar(iAsin),
+            nome: pegar(iNome),
+            quantidade: numero(iQtd) || 1,
+            motivo: pegar(iMotivo),
+            estado: pegar(iEstado),
+            status: pegar(iStatus),
+            comentario: pegar(iComentario),
+            fretePagoPor: pegar(iFretePagoPor),
+            freteCusto: numero(iFreteCusto),
+            reembolsado: numero(iReembolsado),
+            naPolitica: pegar(iNaPolitica),
+            safetReembolso: numero(iSafetValor),
+        });
+    }
+    return itens;
+}
+
+async function handleAmazonDevolucoesRelatorio(req, res, userId) {
+    const tipo = String(req.query.tipo || 'fba').toLowerCase();
+    const cfg = AMAZON_RELATORIOS_DEVOLUCAO[tipo];
+    if (!cfg) return res.status(400).json({ error: `Tipo de relatório desconhecido: ${tipo}.` });
+
+    const { data: perfil, error: erroPerfil } = await supabaseAdmin
+        .from('profiles').select('amazon_returns_reports').eq('id', userId).maybeSingle();
+    if (erroPerfil) {
+        // A coluna é nova (supabase/amazon_devolucoes.sql). Enquanto a migração
+        // não rodar, este endpoint é o único que quebra — a conferência das
+        // tarifas não depende dele. Dizer exatamente o que fazer é melhor do
+        // que devolver o erro cru do Postgres, que não ajuda ninguém.
+        const faltaColuna = /amazon_returns_reports|column .* does not exist/i.test(erroPerfil.message || '');
+        if (faltaColuna) {
+            return res.status(503).json({
+                error: 'Falta rodar a migração do banco: abra o SQL Editor do Supabase e execute supabase/amazon_devolucoes.sql. Só o motivo das devoluções depende disso — a conferência das tarifas acima já funciona.',
+                migracaoPendente: true,
+            });
+        }
+        return res.status(500).json({ error: 'Erro ao ler o estado do relatório de devoluções: ' + erroPerfil.message });
+    }
+
+    const todos = (perfil && perfil.amazon_returns_reports) || {};
+    const atual = todos[tipo] || {};
+    const pedirNovo = req.query.novo === '1';
+    const dias = Math.min(Math.max(Number(req.query.dias) || 30, 1), 60); // a doc limita a 60 dias por relatório
+
+    const salvar = async (novoEstado) => {
+        const mesclado = { ...todos, [tipo]: { ...atual, ...novoEstado } };
+        await supabaseAdmin.from('profiles').update({ amazon_returns_reports: mesclado }).eq('id', userId);
+    };
+
+    if (!pedirNovo && atual.status === 'DONE' && Array.isArray(atual.itens)) {
+        return res.json({ pronto: true, status: 'DONE', itens: atual.itens, geradoEm: atual.geradoEm || null, tipo });
+    }
+
+    if (pedirNovo) {
+        const corpo = {
+            reportType: cfg.reportType,
+            marketplaceIds: [AMAZON_MARKETPLACE_ID],
+            dataStartTime: new Date(Date.now() - dias * 86400000).toISOString(),
+            dataEndTime: new Date(Date.now() - 2 * 60000).toISOString(),
+        };
+        const respCriar = await amazonFetch(userId, '/reports/2021-06-30/reports', { method: 'POST', body: JSON.stringify(corpo) });
+        if (!respCriar.ok) {
+            const texto = await respCriar.text();
+            console.log(`[amazon-diag] falha ao pedir relatorio ${cfg.reportType}: ${respCriar.status} ${texto.slice(0, 300)}`);
+            return res.status(respCriar.status).json({ error: `A Amazon recusou o pedido do relatório de ${cfg.rotulo}: ${texto}` });
+        }
+        const dataCriar = await respCriar.json();
+        await salvar({ reportId: dataCriar.reportId, status: 'IN_QUEUE', pedidoEm: new Date().toISOString(), itens: null });
+        return res.json({ pronto: false, status: 'IN_QUEUE', tipo });
+    }
+
+    if (!atual.reportId) return res.json({ pronto: false, status: null, tipo });
+    if (atual.status === 'FATAL' || atual.status === 'CANCELLED') {
+        return res.status(502).json({ error: `O último relatório de ${cfg.rotulo} falhou na Amazon. Clique para tentar de novo.`, status: atual.status, tipo });
+    }
+
+    const respStatus = await amazonFetch(userId, `/reports/2021-06-30/reports/${encodeURIComponent(atual.reportId)}`);
+    if (!respStatus.ok) return res.status(respStatus.status).json({ error: `Falha ao verificar o relatório de ${cfg.rotulo}: ${await respStatus.text()}` });
+    const dataStatus = await respStatus.json();
+    const novoStatus = dataStatus.processingStatus;
+
+    if (novoStatus === 'IN_QUEUE' || novoStatus === 'IN_PROGRESS') {
+        await salvar({ status: novoStatus });
+        return res.json({ pronto: false, status: novoStatus, pedidoEm: atual.pedidoEm || null, tipo });
+    }
+    if (novoStatus === 'FATAL' || novoStatus === 'CANCELLED') {
+        await salvar({ status: novoStatus, reportId: null });
+        return res.status(502).json({ error: `A Amazon não conseguiu gerar o relatório de ${cfg.rotulo} (${novoStatus}).`, tipo });
+    }
+
+    // DONE sem documento acontece quando não houve devolução nenhuma no
+    // período — é resposta válida, não erro.
+    if (!dataStatus.reportDocumentId) {
+        await salvar({ status: 'DONE', itens: [], geradoEm: new Date().toISOString() });
+        return res.json({ pronto: true, status: 'DONE', itens: [], geradoEm: new Date().toISOString(), tipo });
+    }
+
+    const respDoc = await amazonFetch(userId, `/reports/2021-06-30/documents/${encodeURIComponent(dataStatus.reportDocumentId)}`);
+    if (!respDoc.ok) return res.status(respDoc.status).json({ error: `Falha ao obter o link do relatório de ${cfg.rotulo}: ${await respDoc.text()}` });
+    const dataDoc = await respDoc.json();
+
+    // URL pré-assinada do S3: fetch puro, sem os headers da SP-API (eles
+    // invalidariam a assinatura) — mesmo cuidado do relatório de catálogo.
+    const respArquivo = await fetch(dataDoc.url);
+    if (!respArquivo.ok) return res.status(502).json({ error: `Falha ao baixar o relatório de ${cfg.rotulo} gerado pela Amazon.` });
+    let buffer = Buffer.from(await respArquivo.arrayBuffer());
+    if (dataDoc.compressionAlgorithm === 'GZIP') buffer = zlib.gunzipSync(buffer);
+    const itens = lerTsvDevolucoes(buffer.toString('utf-8'), tipo);
+
+    const geradoEm = new Date().toISOString();
+    await salvar({ status: 'DONE', itens, geradoEm });
+    res.json({ pronto: true, status: 'DONE', itens, geradoEm, tipo });
+}
+
 async function handleAmazonPromocoes(req, res, userId) {
     const params = new URLSearchParams({ marketplaceIds: AMAZON_MARKETPLACE_ID, limit: '100' });
     const brutas = [];
@@ -458,7 +1268,7 @@ async function handleAmazonPromocaoItens(req, res, userId) {
 async function tratarAmazon(req, res) {
     if (req.method === 'POST') return await disconnectAmazon(req, res);
 
-    if (req.query.action === 'pedidos' || req.query.action === 'pedidos-recentes' || req.query.action === 'financas' || req.query.action === 'margem' || req.query.action === 'promocoes' || req.query.action === 'promocao-itens') {
+    if (req.query.action === 'pedidos' || req.query.action === 'pedidos-recentes' || req.query.action === 'financas' || req.query.action === 'margem' || req.query.action === 'promocoes' || req.query.action === 'promocao-itens' || req.query.action === 'devolucoes' || req.query.action === 'cancelamentos' || req.query.action === 'devolucoes-relatorio') {
         const userId = await requireAccess(req, res);
         if (!userId) return;
         try {
@@ -467,6 +1277,9 @@ async function tratarAmazon(req, res) {
             if (req.query.action === 'margem') return await handleAmazonMargem(req, res, userId);
             if (req.query.action === 'promocoes') return await handleAmazonPromocoes(req, res, userId);
             if (req.query.action === 'promocao-itens') return await handleAmazonPromocaoItens(req, res, userId);
+            if (req.query.action === 'devolucoes') return await handleAmazonDevolucoes(req, res, userId);
+            if (req.query.action === 'cancelamentos') return await handleAmazonCancelamentos(req, res, userId);
+            if (req.query.action === 'devolucoes-relatorio') return await handleAmazonDevolucoesRelatorio(req, res, userId);
             return await handleAmazonFinancas(req, res, userId);
         } catch (err) {
             return res.status(500).json({ error: err.message });
@@ -1853,6 +2666,10 @@ module.exports = async (req, res) => {
 
     if (req.query && req.query.provider === 'amazon') {
         return await tratarAmazon(req, res);
+    }
+
+    if (req.query && req.query.provider === 'ml-devolucoes') {
+        return await tratarMlDevolucoes(req, res);
     }
 
     if (req.query && req.query.provider === 'custos-sku') {

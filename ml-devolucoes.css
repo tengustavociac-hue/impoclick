@@ -1,0 +1,274 @@
+/* Devoluções do Mercado Livre. Métricas de layout ficam aqui, não no JS: o
+   design system proíbe px/hex soltos no JavaScript. */
+
+.mld-grid {
+    display: grid;
+    gap: 1rem;
+}
+
+.mld-muted {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.mld-sub {
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--text-muted);
+}
+
+.mld-sub.is-alerta {
+    color: var(--danger);
+    font-weight: 600;
+}
+
+.mld-nota {
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    margin-top: 0.5rem;
+}
+
+.mld-nota.is-alerta {
+    color: var(--warning);
+}
+
+.mld-periodo {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.mld-numeros {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 1rem;
+}
+
+.mld-cartao-rotulo {
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+
+.mld-cartao-valor {
+    font-size: 1.4rem;
+    font-weight: 700;
+    color: var(--text-title);
+    margin-top: 0.2rem;
+}
+
+.mld-cartao-nota {
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    margin-top: 0.25rem;
+}
+
+/* Botão que parece link: abre o detalhamento do pedido na tabela. */
+.mld-link {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    color: var(--primary);
+    text-decoration: underline dotted;
+    cursor: pointer;
+    text-align: left;
+}
+
+.mld-link:hover,
+.mld-link:focus-visible {
+    text-decoration-style: solid;
+}
+
+/* Valor que deveria ter voltado e não voltou: sempre em vermelho, em
+   qualquer lugar da tela. */
+.mld-namesa {
+    color: var(--danger);
+    font-weight: 700;
+}
+
+.mld-premissas {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 1rem;
+    margin-top: 0.75rem;
+}
+
+.mld-detalhe {
+    margin-top: 1rem;
+}
+
+.mld-detalhe summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text-title);
+    font-size: 0.85rem;
+}
+
+.mld-detalhe-corpo {
+    margin-top: 0.75rem;
+}
+
+/* Ranking de motivos: barra proporcional ao motivo mais frequente. */
+.mld-motivos {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    margin: 1rem 0;
+}
+
+.mld-motivo-nome {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-title);
+}
+
+.mld-motivo-trilha {
+    height: 8px;
+    background: var(--border-color);
+    border-radius: 999px;
+    margin-top: 0.3rem;
+    overflow: hidden;
+}
+
+.mld-motivo-barra {
+    height: 100%;
+    background: var(--warning);
+    border-radius: 999px;
+}
+
+.mld-frete {
+    margin: 1rem 0;
+}
+
+.mld-frete h4 {
+    font-size: 0.9rem;
+    color: var(--text-title);
+    margin-bottom: 0.5rem;
+}
+
+.mld-frete-lista {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+.mld-frete-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+    color: var(--text-body);
+}
+
+/* ── Modal de detalhe ── */
+
+.mld-modal-topo {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+}
+
+.mld-modal-bloco {
+    margin-bottom: 1.25rem;
+}
+
+.mld-modal-bloco h4 {
+    font-size: 0.9rem;
+    color: var(--text-title);
+    margin-bottom: 0.5rem;
+}
+
+.mld-modal-rodape {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    margin-top: 1rem;
+}
+
+/* Linha label/valor em flex, não <table>: o .ic-table do design system tem
+   min-width maior que o .modal-card e vazaria pra fora do cartão. */
+.mld-linha {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    padding: 0.45rem 0;
+    border-top: 1px solid var(--border-color);
+    font-size: 0.88rem;
+}
+
+.mld-linha:first-of-type {
+    border-top: none;
+}
+
+.mld-linha.is-total {
+    margin-top: 0.25rem;
+    padding-top: 0.6rem;
+    border-top: 2px solid var(--border-color);
+}
+
+.mld-linha-forte {
+    font-weight: 700;
+    color: var(--text-title);
+}
+
+.mld-linha-valor {
+    font-weight: 600;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.mld-linha-valor.is-forte {
+    font-weight: 700;
+}
+
+/* Uma tarifa no detalhamento: nome em cima, os quatro números embaixo. */
+.mld-tarifa {
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--border-color);
+}
+
+.mld-tarifa.is-alerta {
+    border-left: 3px solid var(--danger);
+    padding-left: 0.5rem;
+}
+
+.mld-tarifa-nome {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-title);
+}
+
+.mld-tarifa-nums {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 0.3rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+
+/* Valor que saiu sem contrapartida: destaque igual em toda a tela. */
+.mld-risco {
+    color: var(--danger);
+    font-weight: 700;
+}
+
+/* Um laudo da triagem dentro do modal, separado do seguinte. */
+.mld-laudo {
+    padding-bottom: 0.5rem;
+    margin-bottom: 0.5rem;
+    border-bottom: 1px dashed var(--border-color);
+}
+
+.mld-laudo:last-child {
+    border-bottom: none;
+    margin-bottom: 0;
+}

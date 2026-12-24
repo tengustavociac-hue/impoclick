@@ -119,6 +119,8 @@
     <link rel="stylesheet" href="ml-painel.css?v=7">
     <link rel="stylesheet" href="ml-conexao.css">
     <link rel="stylesheet" href="amazon-painel.css?v=3">
+    <link rel="stylesheet" href="amazon-devolucoes.css?v=1">
+    <link rel="stylesheet" href="ml-devolucoes.css?v=1">
     <link rel="stylesheet" href="shopee-painel.css?v=2">
     <!-- SheetJS library for native Excel export -->
     <!-- SheetJS pelo CDN oficial, não pelo npm: o pacote "xlsx" do npm está
@@ -848,6 +850,10 @@
                     <span>Patrocinados</span>
                     <span id="nav-badge-ads" class="nav-badge hidden">0</span>
                 </button>
+                        <button class="nav-subitem" data-view="view-ml-devolucoes">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+                            <span>Devoluções</span>
+                        </button>
                     </div>
                 </div>
                 <button class="nav-item" data-view="view-gtin">
@@ -869,6 +875,10 @@
                         <button class="nav-subitem" data-view="view-amazon-promotions">
                             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
                             <span>Promoções</span>
+                        </button>
+                        <button class="nav-subitem" data-view="view-amazon-devolucoes">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+                            <span>Devoluções</span>
                         </button>
                     </div>
                 </div>
@@ -3195,6 +3205,16 @@
             <div id="amazon-promotions-raiz"></div>
         </div>
 
+        <div id="view-ml-devolucoes" class="view-panel hidden">
+            <!-- Devoluções e cancelamentos do Mercado Livre: montado por ml-devolucoes.js. -->
+            <div id="ml-devolucoes-raiz"></div>
+        </div>
+
+        <div id="view-amazon-devolucoes" class="view-panel hidden">
+            <!-- Devoluções e cancelamentos da Amazon: montado por amazon-devolucoes.js. -->
+            <div id="amazon-devolucoes-raiz"></div>
+        </div>
+
         <div id="view-shopee-painel" class="view-panel hidden">
             <!-- Painel da Shopee: montado por shopee-painel.js. -->
             <div id="shopee-painel-raiz"></div>
@@ -3315,6 +3335,8 @@
 <script type="module" src="ml-painel.js?v=15"></script>
 <script type="module" src="amazon-painel.js?v=14"></script>
 <script type="module" src="amazon-promotions.js?v=1"></script>
+<script type="module" src="amazon-devolucoes.js?v=2"></script>
+<script type="module" src="ml-devolucoes.js?v=1"></script>
 <script type="module" src="custos-produto.js?v=6"></script>
 <script type="module" src="shopee-painel.js?v=7"></script>
 <script type="module" src="home-resumo.js?v=1"></script>

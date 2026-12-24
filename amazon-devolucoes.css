@@ -1,0 +1,255 @@
+/* Devoluções da Amazon. Métricas de layout ficam aqui, não no JS: o
+   design system proíbe px/hex soltos no JavaScript. */
+
+.amd-grid {
+    display: grid;
+    gap: 1rem;
+}
+
+.amd-muted {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.amd-sub {
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--text-muted);
+}
+
+.amd-sub.is-alerta {
+    color: var(--danger);
+    font-weight: 600;
+}
+
+.amd-nota {
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    margin-top: 0.5rem;
+}
+
+.amd-nota.is-alerta {
+    color: var(--warning);
+}
+
+.amd-periodo {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.amd-numeros {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 1rem;
+}
+
+.amd-cartao-rotulo {
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+
+.amd-cartao-valor {
+    font-size: 1.4rem;
+    font-weight: 700;
+    color: var(--text-title);
+    margin-top: 0.2rem;
+}
+
+.amd-cartao-nota {
+    color: var(--text-muted);
+    font-size: 0.78rem;
+    margin-top: 0.25rem;
+}
+
+/* Botão que parece link: abre o detalhamento do pedido na tabela. */
+.amd-link {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    color: var(--primary);
+    text-decoration: underline dotted;
+    cursor: pointer;
+    text-align: left;
+}
+
+.amd-link:hover,
+.amd-link:focus-visible {
+    text-decoration-style: solid;
+}
+
+/* Valor que deveria ter voltado e não voltou: sempre em vermelho, em
+   qualquer lugar da tela. */
+.amd-namesa {
+    color: var(--danger);
+    font-weight: 700;
+}
+
+.amd-premissas {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 1rem;
+    margin-top: 0.75rem;
+}
+
+.amd-detalhe {
+    margin-top: 1rem;
+}
+
+.amd-detalhe summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text-title);
+    font-size: 0.85rem;
+}
+
+.amd-detalhe-corpo {
+    margin-top: 0.75rem;
+}
+
+/* Ranking de motivos: barra proporcional ao motivo mais frequente. */
+.amd-motivos {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    margin: 1rem 0;
+}
+
+.amd-motivo-nome {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-title);
+}
+
+.amd-motivo-trilha {
+    height: 8px;
+    background: var(--border-color);
+    border-radius: 999px;
+    margin-top: 0.3rem;
+    overflow: hidden;
+}
+
+.amd-motivo-barra {
+    height: 100%;
+    background: var(--warning);
+    border-radius: 999px;
+}
+
+.amd-frete {
+    margin: 1rem 0;
+}
+
+.amd-frete h4 {
+    font-size: 0.9rem;
+    color: var(--text-title);
+    margin-bottom: 0.5rem;
+}
+
+.amd-frete-lista {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+.amd-frete-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+    color: var(--text-body);
+}
+
+/* ── Modal de detalhe ── */
+
+.amd-modal-topo {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+}
+
+.amd-modal-bloco {
+    margin-bottom: 1.25rem;
+}
+
+.amd-modal-bloco h4 {
+    font-size: 0.9rem;
+    color: var(--text-title);
+    margin-bottom: 0.5rem;
+}
+
+.amd-modal-rodape {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    margin-top: 1rem;
+}
+
+/* Linha label/valor em flex, não <table>: o .ic-table do design system tem
+   min-width maior que o .modal-card e vazaria pra fora do cartão. */
+.amd-linha {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    padding: 0.45rem 0;
+    border-top: 1px solid var(--border-color);
+    font-size: 0.88rem;
+}
+
+.amd-linha:first-of-type {
+    border-top: none;
+}
+
+.amd-linha.is-total {
+    margin-top: 0.25rem;
+    padding-top: 0.6rem;
+    border-top: 2px solid var(--border-color);
+}
+
+.amd-linha-forte {
+    font-weight: 700;
+    color: var(--text-title);
+}
+
+.amd-linha-valor {
+    font-weight: 600;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.amd-linha-valor.is-forte {
+    font-weight: 700;
+}
+
+/* Uma tarifa no detalhamento: nome em cima, os quatro números embaixo. */
+.amd-tarifa {
+    padding: 0.5rem 0;
+    border-top: 1px solid var(--border-color);
+}
+
+.amd-tarifa.is-alerta {
+    border-left: 3px solid var(--danger);
+    padding-left: 0.5rem;
+}
+
+.amd-tarifa-nome {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-title);
+}
+
+.amd-tarifa-nums {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 0.3rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
