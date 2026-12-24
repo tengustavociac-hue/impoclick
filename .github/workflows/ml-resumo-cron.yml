@@ -1,0 +1,15 @@
+name: Pré-calcular resumo de 90 dias do Mercado Livre
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  calcular:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Chamar o cron do resumo
+        run: |
+          curl -sf -X POST "https://www.impoclick.com.br/api/ml-market?action=resumo-cron" \
+            -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"

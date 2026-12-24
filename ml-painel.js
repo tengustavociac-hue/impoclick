@@ -7,7 +7,11 @@
  * anterior poluída).
  *
  * Os números da conta vêm de /api/ml-market?action=resumo (pedidos pagos do
- * período, preço/comissão/frete reais por anúncio). O gasto com Ads vem do
+ * período, preço/comissão/frete reais por anúncio) — exceto em 90 dias, que
+ * usa action=resumo-cache: lê todos os pedidos e todo anúncio que vendeu, não
+ * só os 10 que mais venderam, mas isso não cabe num único request de 60s,
+ * então é pré-calculado por um cron (handleResumoCron em api/ml-market.js) e
+ * fica pronto nessa tabela quando a tela pede. O gasto com Ads vem do
  * mesmo cache que o painel de Patrocinados usa (ml-reviews.js?resource=ads-
  * painel) — período PRÓPRIO, pode não bater com o período de vendas
  * escolhido aqui; por isso o card de Ads mostra o período real dele.
@@ -25,13 +29,14 @@ import { contaDoAnuncio } from './patrocinados-regras.js';
  *   conversao: number | null, full: boolean | null, freteGratis: boolean | null, estoque: number | null, link: string | null,
  *   precoMedio: number | null, comissaoUn: number | null, freteUn: number | null, freteAmostras: number,
  *   velocidade: number, diasDeEstoque: number | null }} ItemVendido
+ * // completo: true só no resumo de 90 dias pré-calculado pelo cron (ver
+ * // handleResumoCron em api/ml-market.js) — topItens tem TODOS os anúncios
+ * // que venderam, não só os RESUMO_TOP_ITENS que mais venderam por receita.
  * @typedef {{
  *   versao?: number,
  *   periodo: { de: string, ate: string, dias: number },
- *   anterior: { de: string, ate: string },
  *   vendas: { receita: number, unidades: number, pedidos: number, ticket: number | null, topItens: ItemVendido[], parcial: boolean },
- *   comparacao: { receita: number | null, unidades: number | null, pedidos: number | null, ticket: number | null },
- *   visitas: number | null, conversao: number | null,
+ *   completo?: boolean,
  * }} Resumo
  * @typedef {{ margemUn: number, margemPct: number, lucro: number }} ContaDoItem
  */
@@ -55,11 +60,16 @@ const CACHE_HORAS_ADS = 6;
 // página inicial (home-resumo.js) reusar a MESMA busca/conta.
 /** @type {{ resumo: Resumo | null, em: number | null, carregando: boolean, erro: string | null,
  *   dias: number, custos: Record<string, number>, impostoPct: number, erroCustos: string | null, custosCarregados: boolean,
+ *   calculandoEmSegundoPlano: boolean,
  *   ads: { carregando: boolean, painel: any | null, ordenar: { coluna: string, desc: boolean } },
  *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null, filtroMargem: string } }} */
 export const estado = {
   resumo: null, em: null, carregando: false, erro: null,
   dias: 30, custos: {}, impostoPct: 0, erroCustos: null, custosCarregados: false,
+  // 90 dias não cabe num request síncrono (ver handleResumoCron em
+  // api/ml-market.js): fica true enquanto a tela espera o cron terminar de
+  // calcular e ainda não tem nenhum resumo completo pra mostrar.
+  calculandoEmSegundoPlano: false,
   // Ordenação clicável da tabela "Ver gasto por anúncio" — mesmo pedido já
   // atendido no painel da Amazon, pra achar rápido o que está com ACOS alto
   // ou vendas no negativo sem rolar a lista toda.
@@ -111,6 +121,34 @@ async function buscar() {
   estado.carregando = true;
   estado.erro = null;
   desenhar();
+
+  // 90 dias não cabe num único request de 60s (todos os pedidos do período +
+  // preço/comissão/frete de TODO anúncio que vendeu, não só os 10 que mais
+  // venderam) — um cron pré-calcula isso aos poucos e guarda pronto; aqui só
+  // se lê o que já estiver pronto. Ver handleResumoCache/handleResumoCron em
+  // api/ml-market.js.
+  if (dias === 90) {
+    const cache = await chamar('/api/ml-market?action=resumo-cache', 15000);
+    estado.carregando = false;
+    if (dias !== estado.dias) { buscar(); return; }
+    if (!cache) {
+      estado.erro = 'Não foi possível falar com o Mercado Livre agora. Tente atualizar em instantes.';
+      desenhar();
+      return;
+    }
+    if (!cache.pronto) {
+      estado.calculandoEmSegundoPlano = true;
+      estado.erro = cache.erro || null;
+      desenhar();
+      return;
+    }
+    estado.calculandoEmSegundoPlano = false;
+    estado.resumo = cache.resumo;
+    estado.em = cache.resumoEm ? Date.parse(cache.resumoEm) : Date.now();
+    try { localStorage.setItem(CACHE + '-' + dias, JSON.stringify({ em: estado.em, resumo: cache.resumo })); } catch { /* sem armazenamento */ }
+    desenhar();
+    return;
+  }
 
   // Até 60 s: o resumo lê pedidos de dois períodos, o preço, a comissão e o
   // frete reais de cada anúncio.
@@ -176,6 +214,7 @@ async function salvarImposto(texto) {
 function trocarPeriodo(dias) {
   if (dias === estado.dias) return;
   estado.dias = dias;
+  estado.calculandoEmSegundoPlano = false;
   try { localStorage.setItem(PERIODO_GUARDADO, String(dias)); } catch { /* sem armazenamento */ }
   const guardado = lerCache(dias);
   if (guardado) {
@@ -552,7 +591,9 @@ function blocoMargemMl(r) {
             })
           : h('p', { className: 'mlp-sub' }, `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`),
         h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
-          `Só os ${r.vendas.topItens.length} anúncios que mais venderam no período — não é o catálogo inteiro.`));
+          r.completo
+            ? `Todos os ${r.vendas.topItens.length} anúncios que venderam no período.`
+            : `Só os ${r.vendas.topItens.length} anúncios que mais venderam no período — não é o catálogo inteiro.`));
 
   // Recolhido por padrão, mesma ideia do painel da Amazon. O id é o alvo do
   // cartão "Falta cadastro" em blocoVisaoLiquidaMl — clicar nele abre e rola
@@ -714,6 +755,16 @@ function tela() {
       Button({ variant: 'outline', iconLeft: 'refresh', children: estado.carregando ? 'Atualizando…' : 'Atualizar',
         disabled: estado.carregando, on: { click: () => { buscar(); } } })));
 
+  if (!r && estado.calculandoEmSegundoPlano) {
+    return h('div', { className: 'mlp' }, topo, Card({ children: [
+      h('div', { className: 'mlp-carregando' },
+        h('span', { className: 'mlp-girando', attrs: { 'aria-hidden': 'true' } }),
+        h('div', {},
+          h('div', { className: 'mlp-tarefa' }, 'Calculando os 90 dias completos em segundo plano…'),
+          h('p', { className: 'mlp-texto' }, 'Isso roda sozinho a cada 15 minutos e cobre todos os pedidos e anúncios do período, sem o teto da busca rápida. Volte em alguns minutos e clique em Atualizar.'))),
+      Button({ variant: 'outline', iconLeft: 'refresh', children: 'Atualizar', on: { click: () => { buscar(); } } }),
+    ] }));
+  }
   if (estado.erro && !r) return h('div', { className: 'mlp' }, topo, Alert({ tone: 'danger', title: 'Não foi possível carregar o painel', children: estado.erro }));
   if (!r) {
     return h('div', { className: 'mlp' }, topo, Card({ children: [
@@ -730,6 +781,10 @@ function tela() {
   return h('div', { className: 'mlp' },
     topo,
     estado.erro ? Alert({ tone: 'warning', title: 'Mostrando os últimos dados carregados', children: estado.erro }) : null,
+    (!estado.erro && estado.calculandoEmSegundoPlano)
+      ? Alert({ tone: 'info', title: 'Atualizando em segundo plano',
+        children: 'Mostrando o último cálculo completo dos 90 dias. Um novo está sendo calculado agora; clique em Atualizar daqui a pouco pra ver o mais recente.' })
+      : null,
     r.vendas.parcial
       ? Alert({ tone: 'info', title: 'Muitos pedidos no período',
         children: 'A conta usou os pedidos mais recentes; os mais antigos podem ter ficado de fora. Escolha um período menor para ver tudo.' })

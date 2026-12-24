@@ -1,6 +1,17 @@
+const crypto = require('crypto');
 const { mlFetch, requireAccess, itemsMultiget, supabaseAdmin } = require('./_ml-helper');
 const { metricasDoItem } = require('./_ads-painel');
 const { shopeeFetch } = require('./_shopee-helper');
+
+// Comparação à prova de timing attack pro header x-cron-secret — mesma
+// função do ml-reviews.js, copiada em vez de compartilhada (arquivo helper
+// comum só existe pra lógica de API do ML de verdade, ver _ml-helper.js).
+function safeEqual(a, b) {
+    const bufA = Buffer.from(String(a || ''), 'utf8');
+    const bufB = Buffer.from(String(b || ''), 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function numShopeeMarket(v) {
     if (v === null || v === undefined || v === '') return null;
@@ -1190,6 +1201,19 @@ const RESUMO_ITENS_PARA_ESTOQUE = 20;
 // Envios de cada anúncio lidos para estimar o frete que o vendedor paga.
 const RESUMO_ENVIOS_POR_ITEM = 3;
 
+// Pré-cálculo em segundo plano do resumo de 90 dias (ver handleResumoCron,
+// mais abaixo) — tetos bem mais folgados que os da tela síncrona acima,
+// porque o trabalho é espalhado em vários ticks de 15 em 15 minutos em vez de
+// caber num único request de 60s.
+const RESUMO_CRON_PEDIDOS_PAGINAS = 200; // até 10.000 pedidos no período
+const RESUMO_CRON_PEDIDOS_ORCAMENTO_MS = 40000;
+const RESUMO_CRON_ITENS_POR_LOTE = 15;
+const RESUMO_CRON_ORCAMENTO_MS = 50000; // por usuário, por tick
+const RESUMO_CRON_ORCAMENTO_GERAL_MS = 55000; // pra rodada inteira, dentro dos 60s da function
+// Não recomeça um ciclo novo enquanto o último resumo bom não estiver velho
+// o bastante — senão cada tick de 15 min reiniciaria o trabalho do zero.
+const RESUMO_CRON_REFRESH_MS = 20 * 60 * 1000;
+
 const numeroMl = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
 /** Dia no calendário de Brasília ("AAAA-MM-DD"): o vendedor conta o dia dele. */
@@ -1224,8 +1248,15 @@ async function jsonDoMl(userId, caminho, opcoes, rotuloDiag) {
  *
  * `detalhado` liga os cortes que só o período atual usa (por dia, por anúncio,
  * por dia da semana, por hora e compradores).
+ *
+ * `opcoes` deixa o cron de pré-cálculo (ver handleResumoCron) usar um teto de
+ * páginas e de tempo bem maior que o da tela síncrona: ele não precisa deixar
+ * margem pro resto do handleResumo no mesmo request, porque isso acontece em
+ * ticks separados.
  */
-async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado) {
+async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado, opcoes) {
+    const paginasMax = (opcoes && opcoes.paginasMax) || RESUMO_PEDIDOS_PAGINAS;
+    const orcamentoMs = (opcoes && opcoes.orcamentoMs) || RESUMO_PEDIDOS_ORCAMENTO_MS;
     const porDia = new Map();
     const porItem = new Map();
     const porDiaSemana = [0, 0, 0, 0, 0, 0, 0];
@@ -1244,13 +1275,13 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado) {
     const linhasDeTaxa = [];
     const inicio = Date.now();
 
-    for (let pagina = 0; pagina < RESUMO_PEDIDOS_PAGINAS; pagina += 1) {
+    for (let pagina = 0; pagina < paginasMax; pagina += 1) {
         // Corte por tempo, não só por página: período de 90 dias numa conta
         // de muito volume pode não caber nas RESUMO_PEDIDOS_PAGINAS dentro do
         // tempo que sobra pro resto do handleResumo (detalhe dos itens,
         // estoque, frete...) — melhor parar aqui e avisar "amostra parcial"
         // do que arriscar a function inteira ser encerrada sem responder nada.
-        if (Date.now() - inicio > RESUMO_PEDIDOS_ORCAMENTO_MS) { parcial = true; break; }
+        if (Date.now() - inicio > orcamentoMs) { parcial = true; break; }
         const qs = `seller=${mlUserId}&order.status=paid`
             + `&order.date_created.from=${de}T00:00:00.000-03:00&order.date_created.to=${ate}T23:59:59.000-03:00`
             + `&sort=date_desc&limit=${RESUMO_PEDIDOS_POR_PAGINA}&offset=${pagina * RESUMO_PEDIDOS_POR_PAGINA}`;
@@ -1605,8 +1636,193 @@ async function handleResumo(req, res, userId) {
     });
 }
 
+/**
+ * Lê o cache do resumo de 90 dias pré-calculado pelo cron (ver
+ * handleResumoCron). A tela usa isto no lugar de action=resumo quando
+ * dias=90 — o painel de hoje (ml-painel.js) só lê versao/periodo e
+ * vendas.{topItens,unidades,pedidos,parcial}, então é só isso que o cron
+ * calcula; não precisa repetir conta/comparação/estoque/etc. da tela síncrona.
+ */
+async function handleResumoCache(req, res, userId) {
+    const { data, error } = await supabaseAdmin
+        .from('ml_resumo_cache')
+        .select('resumo, resumo_em, fase, erro')
+        .eq('user_id', userId)
+        .maybeSingle();
+    if (error) return res.status(500).json({ error: error.message });
+    if (!data || !data.resumo) {
+        return res.json({ pronto: false, calculando: !!(data && data.fase), erro: (data && data.erro) || null });
+    }
+    res.json({
+        pronto: true, resumo: data.resumo, resumoEm: data.resumo_em,
+        calculando: !!data.fase, erro: data.erro || null,
+    });
+}
+
+/**
+ * Pedidos e anúncios vendidos dos 90 dias, sem os tetos da tela síncrona:
+ * todos os pedidos do período (não só os que cabem em RESUMO_PEDIDOS_PAGINAS)
+ * e a lista INTEIRA de anúncios que venderam (não só o RESUMO_TOP_ITENS). O
+ * enriquecimento de cada anúncio (link, preço médio, comissão, frete) fica
+ * pendente em itensPendentes — é feito aos poucos pela fase 'itens' do ciclo,
+ * ver cicloResumoCron.
+ */
+async function iniciarResumoCron(userId) {
+    const dias = 90;
+    const ate = diaBrasilia(Date.now());
+    const de = somarDiasIso(ate, -(dias - 1));
+
+    const r = await mlFetch(userId, '/users/me', {}, true);
+    if (!r.resp.ok) throw new Error('Conta do Mercado Livre desconectada.');
+    const mlUserId = r.mlUserId;
+
+    const vendas = await pedidosDoPeriodo(userId, mlUserId, de, ate, true, {
+        paginasMax: RESUMO_CRON_PEDIDOS_PAGINAS,
+        orcamentoMs: RESUMO_CRON_PEDIDOS_ORCAMENTO_MS,
+    });
+    const ordenados = [...vendas.porItem.values()].sort((a, b) => b.receita - a.receita);
+
+    const rascunho = {
+        versao: RESUMO_VERSAO,
+        periodo: { de, ate, dias },
+        vendas: {
+            receita: vendas.receita,
+            unidades: vendas.unidades,
+            pedidos: vendas.pedidos,
+            ticket: vendas.pedidos > 0 ? vendas.receita / vendas.pedidos : null,
+            topItens: [],
+            parcial: vendas.parcial,
+        },
+        // A tela usa isto pra trocar a legenda "só os 10 que mais venderam"
+        // por "todos os anúncios que venderam" — só o cron devolve a lista inteira.
+        completo: true,
+    };
+    return { rascunho, itensPendentes: ordenados, itensProntos: [], indiceProximo: 0 };
+}
+
+/** Preço médio, comissão média e link de UM anúncio — o que a tabela de custo por produto mostra. */
+function enriquecerItemResumoCron(item, ficha) {
+    item.link = (ficha && ficha.permalink) || null;
+    item.precoMedio = item.unidades > 0 ? item.receita / item.unidades : null;
+    item.comissaoUn = item.unidades > 0 ? item.tarifa / item.unidades : null;
+    delete item.tarifa;
+    delete item.envios;
+    return item;
+}
+
+/**
+ * Um passo do pré-cálculo de UM usuário: começa um ciclo novo (fase
+ * 'pedidos', ver iniciarResumoCron) se não tiver um em andamento e o último
+ * resumo bom já estiver velho, ou continua de onde o ciclo em andamento
+ * parou (fase 'itens', lote de anúncios por vez). Sempre que o orçamento de
+ * tempo acaba no meio, salva o progresso e volta — o próximo tick (15 min
+ * depois) continua exatamente dali.
+ */
+async function cicloResumoCron(userId, orcamentoMs) {
+    const inicioTick = Date.now();
+    const { data: linha, error: erroLeitura } = await supabaseAdmin
+        .from('ml_resumo_cache')
+        .select('fase, progresso, resumo_em')
+        .eq('user_id', userId)
+        .maybeSingle();
+    if (erroLeitura) throw new Error(erroLeitura.message);
+
+    let progresso = linha && linha.progresso;
+    if (!linha || !linha.fase) {
+        if (linha && linha.resumo_em && Date.now() - new Date(linha.resumo_em).getTime() < RESUMO_CRON_REFRESH_MS) {
+            return 'resumo ainda fresco, nada a fazer';
+        }
+        progresso = await iniciarResumoCron(userId);
+        await supabaseAdmin.from('ml_resumo_cache').upsert({
+            user_id: userId, fase: 'itens', progresso, erro: null, atualizado_em: new Date().toISOString(),
+        }, { onConflict: 'user_id' });
+    }
+
+    const r = await mlFetch(userId, '/users/me', {}, true);
+    if (!r.resp.ok) throw new Error('Conta do Mercado Livre desconectada.');
+    const mlUserId = r.mlUserId;
+
+    const pendentes = progresso.itensPendentes;
+    while (progresso.indiceProximo < pendentes.length) {
+        if (Date.now() - inicioTick > orcamentoMs) {
+            await supabaseAdmin.from('ml_resumo_cache').upsert({
+                user_id: userId, fase: 'itens', progresso, erro: null, atualizado_em: new Date().toISOString(),
+            }, { onConflict: 'user_id' });
+            return `parcial: ${progresso.indiceProximo}/${pendentes.length} anúncios, continua no próximo ciclo`;
+        }
+        const lote = pendentes.slice(progresso.indiceProximo, progresso.indiceProximo + RESUMO_CRON_ITENS_POR_LOTE);
+        const ids = lote.map((i) => i.id);
+        const [fichas] = await Promise.all([
+            itemsMultiget(userId, ids, 'id,permalink'),
+            fretesDosItens(userId, mlUserId, lote),
+        ]);
+        const porId = new Map();
+        for (const f of Array.isArray(fichas) ? fichas : []) {
+            if (f.code === 200 && f.body) porId.set(f.body.id, f.body);
+        }
+        for (const item of lote) {
+            enriquecerItemResumoCron(item, porId.get(item.id));
+            progresso.itensProntos.push(item);
+        }
+        progresso.indiceProximo += lote.length;
+    }
+
+    const resumoFinal = progresso.rascunho;
+    resumoFinal.vendas.topItens = progresso.itensProntos;
+    await supabaseAdmin.from('ml_resumo_cache').upsert({
+        user_id: userId, resumo: resumoFinal, resumo_em: new Date().toISOString(),
+        fase: null, progresso: null, erro: null, atualizado_em: new Date().toISOString(),
+    }, { onConflict: 'user_id' });
+    return `resumo completo: ${progresso.itensProntos.length} anúncios`;
+}
+
+/** Chamado pelo GitHub Actions a cada 15 min (x-cron-secret) — ver module.exports abaixo. */
+async function handleResumoCron(res) {
+    const { data: profiles, error } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .not('ml_access_token', 'is', null);
+    if (error) return res.status(500).json({ error: error.message });
+
+    const inicio = Date.now();
+    const resultados = [];
+    for (const profile of profiles || []) {
+        if (Date.now() - inicio > RESUMO_CRON_ORCAMENTO_GERAL_MS) {
+            resultados.push({ usuario: profile.id.slice(0, 8), status: 'pulado (tempo da rodada esgotado)' });
+            continue;
+        }
+        try {
+            const status = await cicloResumoCron(profile.id, RESUMO_CRON_ORCAMENTO_MS);
+            resultados.push({ usuario: profile.id.slice(0, 8), status });
+        } catch (err) {
+            await supabaseAdmin.from('ml_resumo_cache').upsert({
+                user_id: profile.id, erro: err.message, atualizado_em: new Date().toISOString(),
+            }, { onConflict: 'user_id' });
+            resultados.push({ usuario: profile.id.slice(0, 8), status: `erro: ${err.message}` });
+        }
+    }
+    res.json({ ok: true, resultados });
+}
 
 module.exports = async (req, res) => {
+    // Chamado pelo GitHub Actions a cada 15 min pra pré-calcular o resumo de
+    // 90 dias (ver handleResumoCron) — mesmo padrão do ml-reviews.js: varre
+    // TODOS os usuários, não é desta ou daquela conta, por isso vem antes do
+    // requireAccess (que exige um usuário logado específico).
+    const cronSecret = req.headers['x-cron-secret'];
+    if (cronSecret !== undefined) {
+        if (!process.env.CRON_SECRET || !safeEqual(cronSecret, process.env.CRON_SECRET)) {
+            return res.status(403).json({ error: 'Invalid cron secret.' });
+        }
+        if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed.' });
+        if (req.query.action !== 'resumo-cron') return res.status(400).json({ error: 'Parâmetro action inválido para o cron. Use resumo-cron.' });
+        try {
+            return await handleResumoCron(res);
+        } catch (err) {
+            return res.status(500).json({ error: err.message });
+        }
+    }
+
     // Sem isso a Vercel gera ETag e responde 304 em GETs repetidos com os
     // mesmos headers — e como 304 vem com corpo vazio, a extensão (e o
     // painel da Shopee) liam isso como falha e mostravam "não foi possível
@@ -1642,7 +1858,8 @@ module.exports = async (req, res) => {
             case 'catalogo': return await handleCatalogo(req, res, userId);
             case 'visitas': return await handleVisitas(req, res, userId);
             case 'resumo': return await handleResumo(req, res, userId);
-            default: return res.status(400).json({ error: 'Parâmetro action inválido. Use category, fee, item, bestseller, performance, analise, catalogo, visitas ou resumo.' });
+            case 'resumo-cache': return await handleResumoCache(req, res, userId);
+            default: return res.status(400).json({ error: 'Parâmetro action inválido. Use category, fee, item, bestseller, performance, analise, catalogo, visitas, resumo ou resumo-cache.' });
         }
     } catch (err) {
         res.status(500).json({ error: err.message });
