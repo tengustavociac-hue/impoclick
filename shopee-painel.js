@@ -41,14 +41,15 @@ export const estado = {
     pedidosAnalisados: 0,
     pedidosComErro: 0,
     cortado: false,
-    /** @type {Record<string, any>} Somas acumuladas por produto, fatia a fatia. */
+    /** @type {Record<string, any>} Somas do resumo pré-calculado, por produto. */
     bruto: {},
-    /** @type {Record<string, any>} Gasto de anúncios por produto (vem só na 1ª fatia). */
+    /** @type {Record<string, any>} Gasto de anúncios por produto. */
     adsPorItem: {},
-    /** @type {number | null} Início fixo do período, repetido em cada continuação. */
-    periodoDe: null,
-    /** @type {number | null} Onde a próxima fatia começa; null quando o período fechou. */
-    proximoAte: null,
+    // Pré-cálculo de 90 dias em segundo plano ainda não rodou nenhuma vez
+    // (ver handleMargemCron em api/ml-status.js) — fica true enquanto a tela
+    // espera o cron terminar e ainda não tem nenhum resumo completo pra
+    // mostrar.
+    calculandoEmSegundoPlano: false,
     /** @type {{ disponivel: boolean, motivo: string | null, campanhas: number, campanhasComGasto: number, comItemId: number, gastoLoja: number | null } | null} */
     ads: null,
     /** @type {string | null} Produto aberto no modal de detalhamento. */
@@ -236,70 +237,47 @@ function seletorFaixaMargem() {
   });
 }
 
-// Teto de fatias por rodada: evita que uma conta gigante fique buscando
-// para sempre sozinha. Ao bater o teto a tela oferece o botão de continuar.
-const SHP_MARGEM_MAX_FATIAS = 12;
-
 /** @param {number} dias */
 function trocarPeriodoShopee(dias) {
   if (dias === estado.margem.dias) return;
   estado.margem.dias = dias;
-  buscarMargem(true);
+  buscarMargem();
 }
 
-/** @param {boolean} [reiniciar] */
-async function buscarMargem(reiniciar) {
+// Lê o resumo pré-calculado em segundo plano por um cron (a cada 15 min, ver
+// handleMargemCron/cicloMargemCronShopee em api/ml-status.js) em vez de
+// recalcular ao vivo toda vez que a aba abre — a Shopee cobra uma chamada de
+// escrow POR PEDIDO, o que já tinha levado a conta a precisar de várias
+// rodadas automáticas e, às vezes, a travar no meio. Qualquer período (7 a
+// 90 dias) é um recorte instantâneo do mesmo cache de 90 dias.
+async function buscarMargem() {
   if (!estado.custosCarregados) await buscarCustos();
-  if (reiniciar || !estado.margem.carregouUmaVez) {
-    estado.margem.bruto = {};
-    estado.margem.adsPorItem = {};
-    estado.margem.periodoDe = null;
-    estado.margem.proximoAte = null;
-    estado.margem.pedidosAnalisados = 0;
-    estado.margem.pedidosComErro = 0;
-  }
   estado.margem.carregando = true;
   estado.margem.erro = null;
   desenhar();
 
-  // Segue sozinho até fechar o período: o vendedor pediu a conta dos 30
-  // dias, não de uma amostra — parar no meio e esperar um clique só
-  // transferiria pra ele um trabalho que a tela pode fazer.
-  for (let fatia = 0; fatia < SHP_MARGEM_MAX_FATIAS; fatia += 1) {
-    const qs = estado.margem.proximoAte
-      ? `&de=${estado.margem.periodoDe}&ate=${estado.margem.proximoAte}&dias=${estado.margem.dias}`
-      : `&dias=${estado.margem.dias}`;
-    // Cada fatia é uma chamada de escrow por pedido (ver handleShopeeMargem),
-    // por isso o timeout alto.
-    const r = await shopeeApiFetch(`/api/ml-status?provider=shopee&action=margem${qs}`, 55000);
-    if (!r) {
-      estado.margem.carregando = false;
-      estado.margem.carregouUmaVez = true;
-      estado.margem.erro = Object.keys(estado.margem.bruto).length
-        ? 'A conta ficou pela metade: não consegui carregar o resto dos pedidos. Clique em "Continuar" para tentar de novo.'
-        : 'Não foi possível calcular a margem agora. Tente de novo em instantes.';
-      desenhar();
-      return;
-    }
-
-    mesclarBrutoMargem(r.itens || []);
-    if (r.ads) estado.margem.ads = r.ads;
-    if (r.adsPorItem) estado.margem.adsPorItem = r.adsPorItem;
-    if (r.periodo && r.periodo.de) estado.margem.periodoDe = r.periodo.de;
-    estado.margem.pedidosAnalisados += r.pedidosAnalisados || 0;
-    estado.margem.pedidosComErro += r.pedidosComErro || 0;
-    estado.margem.proximoAte = r.proximoAte || null;
-    estado.margem.cortado = !!r.cortado;
-
-    // Mostra o progresso a cada fatia, em vez de deixar a tela parada.
-    estado.margem.carregouUmaVez = true;
-    estado.margem.itens = derivarItensMargem();
-    desenhar();
-
-    if (!estado.margem.proximoAte) break;
-  }
-
+  const cache = await shopeeApiFetch(`/api/ml-status?provider=shopee&action=margem-cache&dias=${estado.margem.dias}`, 15000);
   estado.margem.carregando = false;
+  estado.margem.carregouUmaVez = true;
+  if (!cache) {
+    estado.margem.erro = 'Não foi possível calcular a margem agora. Tente de novo em instantes.';
+    desenhar();
+    return;
+  }
+  if (!cache.pronto) {
+    estado.margem.calculandoEmSegundoPlano = true;
+    estado.margem.erro = cache.erro || null;
+    desenhar();
+    return;
+  }
+  estado.margem.calculandoEmSegundoPlano = false;
+  estado.margem.bruto = {};
+  mesclarBrutoMargem(cache.resumo.itens || []);
+  estado.margem.ads = cache.resumo.ads || null;
+  estado.margem.adsPorItem = cache.resumo.adsPorItem || {};
+  estado.margem.pedidosAnalisados = cache.resumo.pedidosAnalisados || 0;
+  estado.margem.pedidosComErro = cache.resumo.pedidosComErro || 0;
+  estado.margem.cortado = !!cache.resumo.cortado;
   estado.margem.itens = derivarItensMargem();
   desenhar();
 }
@@ -652,17 +630,17 @@ function blocoMargem() {
     h('span', { className: 'shp-nota' }, 'Mesmo valor usado no Catálogos e no Patrocinados do Mercado Livre.'));
 
   let corpo;
-  if (m.carregando && !m.itens.length) {
-    corpo = h('p', { className: 'shp-sub' }, 'Somando as tarifas de cada pedido e o gasto das campanhas…');
+  if (m.calculandoEmSegundoPlano) {
+    corpo = h('div', {},
+      h('p', { className: 'shp-sub' }, 'Calculando os 90 dias completos em segundo plano… Isso roda sozinho a cada 15 minutos. Volte em alguns minutos e clique em Atualizar.'),
+      Button({ variant: 'outline', size: 'sm', children: 'Atualizar', disabled: m.carregando, on: { click: () => buscarMargem() } }));
+  } else if (m.carregando && !m.carregouUmaVez) {
+    corpo = h('p', { className: 'shp-sub' }, 'Calculando…');
   } else if (m.erro) {
     corpo = h('div', {},
       Alert({ tone: 'danger', title: 'Erro ao calcular a margem', children: m.erro }),
       h('div', { className: 'shp-margem-acao' },
         Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })));
-  } else if (!m.carregouUmaVez) {
-    corpo = h('div', {},
-      h('p', { className: 'shp-sub' }, 'Calcula o que sobra de cada produto depois da tarifa da Shopee, do gasto com anúncios, do imposto e do custo do produto.'),
-      Button({ variant: 'primary', children: 'Calcular margem', disabled: m.carregando, on: { click: () => buscarMargem() } }));
   } else if (!m.itens.length) {
     corpo = EmptyState({
       icon: 'inventory_2',
@@ -671,15 +649,13 @@ function blocoMargem() {
     });
   } else {
     corpo = h('div', {},
-      m.carregando && h('p', { className: 'shp-sub' },
-        `Carregando o período… ${m.pedidosAnalisados} pedido(s) lidos até agora.`),
       m.ads && !m.ads.disponivel && Alert({
         tone: 'warning', title: 'Gasto com anúncios indisponível',
         children: 'A loja não liberou o módulo de Anúncios na Shopee Open Platform, então a margem abaixo ainda não desconta o custo de ADS. O resto do cálculo (tarifa, imposto e custo) está completo.',
       }),
-      m.cortado && !m.carregando && Alert({
-        tone: 'warning', title: `A varredura parou antes de fechar os ${m.dias} dias`,
-        children: 'Os números abaixo cobrem só os pedidos já lidos. Clique em "Continuar" para completar o período.',
+      m.cortado && Alert({
+        tone: 'warning', title: 'Amostra parcial',
+        children: 'O cron em segundo plano ainda está completando os 90 dias — os números abaixo cobrem só o que já foi processado. Tente de novo em instantes.',
       }),
       h('div', { className: 'shp-filtro-margem' }, seletorFaixaMargem()),
       Input({
@@ -717,8 +693,7 @@ function blocoMargem() {
           + (m.ads && m.ads.disponivel ? ` · ${m.ads.campanhasComGasto} campanha(s) com gasto` : '')
           + (m.cortado ? ' · período ainda incompleto' : ' · período completo')),
         h('span', { className: 'shp-margem-botoes' },
-          m.cortado && Button({ variant: 'primary', size: 'sm', children: 'Continuar', disabled: m.carregando, on: { click: () => buscarMargem(false) } }),
-          Button({ variant: 'outline', size: 'sm', children: 'Recalcular do zero', disabled: m.carregando, on: { click: () => buscarMargem(true) } }))));
+          Button({ variant: 'outline', size: 'sm', children: 'Recalcular', disabled: m.carregando, on: { click: () => buscarMargem() } }))));
   }
 
   // Recolhido por padrão, igual ao painel da Amazon: o card "Quanto está
@@ -843,7 +818,7 @@ function topoShopee() {
       h('p', { className: 'shp-topo-sub' }, 'Quanto sobra líquido por produto, depois de tarifa, imposto, custo e Ads.')),
     h('div', { className: 'shp-acoes' },
       Button({ variant: 'outline', iconLeft: 'refresh', children: carregando ? 'Atualizando…' : 'Atualizar',
-        disabled: carregando, on: { click: () => { buscarMargem(true); } } })));
+        disabled: carregando, on: { click: () => { buscarMargem(); } } })));
 }
 
 function tela() {

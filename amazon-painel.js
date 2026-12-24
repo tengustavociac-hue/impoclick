@@ -77,9 +77,8 @@ export const estado = {
   margem: {
     carregando: false,
     carregouUmaVez: false,
-    // Somas brutas por SKU, acumuladas de todas as páginas (nextToken) já
-    // buscadas nesta sessão — "itens" (derivado, pra tela) é recalculado
-    // destas somas a cada página nova, nunca sobrescrito por uma página só.
+    // Somas brutas por SKU do resumo pré-calculado (ver buscarMargem) —
+    // "itens" (derivado, pra tela) é recalculado destas somas a cada leitura.
     /** @type {Record<string, { sku: string, unidades: number, receita: number, taxas: number, porTipo: Record<string, number>, moeda: string | null, pedidos: number }>} */
     bruto: {},
     /** @type {ItemMargem[]} */
@@ -87,19 +86,20 @@ export const estado = {
     pedidosAnalisados: 0,
     pedidosComErro: 0,
     cortado: false,
-    /** @type {string | null} página seguinte da Finances API, ou null se começando/completo */
-    nextToken: null,
-    // Janela de dias realmente pedida à Finances API na última vez que a
-    // busca foi (re)iniciada — pedido do usuário pra não ratear gasto de Ads
-    // de N dias por unidades de uma janela diferente (ver buscarMargem).
+    // Pré-cálculo de 90 dias em segundo plano ainda não rodou nenhuma vez
+    // (ver handleMargemCron em api/ml-status.js) — fica true enquanto a tela
+    // espera o cron terminar e ainda não tem nenhum resumo completo pra
+    // mostrar.
+    calculandoEmSegundoPlano: false,
+    // Janela de dias realmente usada na última leitura do cache — pedido do
+    // usuário pra não ratear gasto de Ads de N dias por unidades de uma
+    // janela diferente (ver buscarMargem/contaMargemItem).
     diasJanelaUsada: 30,
     // Período escolhido À MÃO no seletor da tela (7/15/30/60/90) — sobrepõe o
     // ajuste automático pela janela do relatório de Ads (diasPeriodoAds) até
     // o usuário escolher outro. null = segue o automático de sempre.
     /** @type {number | null} */
     diasEscolhidos: null,
-    // Quantas vezes buscarMargem() já se rechamou sozinho (ver RODADAS_AUTO_MAX).
-    rodadasAuto: 0,
     /** @type {string | null} */
     erro: null,
     /** @type {string | null} SKU com o detalhamento da taxa aberto no momento. */
@@ -529,90 +529,57 @@ function seletorFaixaMargem() {
   });
 }
 
-// Teto de rechamadas automáticas de buscarMargem() dentro de um só cálculo —
-// cada uma busca até ~35s de pedidos (ver AMAZON_MARGEM_ORCAMENTO_MS no
-// backend). 12 rodadas cobre bem mais que o normal de uma conta de 90 dias
-// sem deixar uma conta anormalmente grande martelando a Amazon pra sempre.
-const RODADAS_AUTO_MAX = 12;
-
-// reiniciar=true (1º cálculo ou botão "Recomeçar do zero") zera o acumulado
-// e busca a partir do início do período de novo — reiniciar=false (botão
-// "Continuar carregando pedidos", só aparece se passar do teto de rodadas
-// automáticas) retoma de estado.margem.nextToken, sem perder o que as
-// páginas anteriores somaram.
 /** @param {number} dias */
 function trocarPeriodoMargem(dias) {
   if (dias === (estado.margem.diasEscolhidos ?? estado.margem.diasJanelaUsada)) return;
   estado.margem.diasEscolhidos = dias;
-  buscarMargem(true);
+  buscarMargem();
 }
 
-/** @param {boolean} [reiniciar] */
-async function buscarMargem(reiniciar) {
+// Lê o resumo pré-calculado em segundo plano por um cron (a cada 15 min, ver
+// handleMargemCron/cicloMargemCronAmazon em api/ml-status.js) em vez de
+// recalcular ao vivo toda vez que a aba abre — a Finances API paginada
+// direto da tela já levou a conta a precisar de várias rodadas automáticas
+// (até ~35s cada) numa conta grande. Qualquer período (7 a 90 dias) é um
+// recorte instantâneo do mesmo cache de 90 dias.
+async function buscarMargem() {
   if (!estado.custosCarregados) await buscarCustos();
-  const reiniciando = reiniciar || !estado.margem.carregouUmaVez;
-  if (reiniciando) {
-    estado.margem.bruto = {};
-    estado.margem.nextToken = null;
-    estado.margem.pedidosAnalisados = 0;
-    estado.margem.pedidosComErro = 0;
-    estado.margem.rodadasAuto = 0;
-    // Com um período escolhido à mão no seletor, ele manda — senão, mesmo
-    // pedido de sempre: se já tem um relatório de Ads carregado cobrindo mais
-    // que 30 dias, busca pedidos/unidades na MESMA janela, em vez de sempre
-    // travar em 30 dias — ratear gasto de 90 dias por unidades de só 30 dias
-    // infla o custo por unidade quando as vendas recentes caem (ex.: produto
-    // fica sem estoque). Ver diasPeriodoAds() e contaMargemItem().
-    estado.margem.diasJanelaUsada = estado.margem.diasEscolhidos != null
-      ? estado.margem.diasEscolhidos
-      : (estado.ads.produtos.length ? diasPeriodoAds() : 30);
-  }
+  // Com um período escolhido à mão no seletor, ele manda — senão, mesmo
+  // pedido de sempre: se já tem um relatório de Ads carregado cobrindo mais
+  // que 30 dias, lê pedidos/unidades na MESMA janela, em vez de sempre
+  // travar em 30 dias — ratear gasto de 90 dias por unidades de só 30 dias
+  // infla o custo por unidade quando as vendas recentes caem (ex.: produto
+  // fica sem estoque). Ver diasPeriodoAds() e contaMargemItem().
+  const dias = estado.margem.diasEscolhidos != null
+    ? estado.margem.diasEscolhidos
+    : (estado.ads.produtos.length ? diasPeriodoAds() : 30);
   estado.margem.carregando = true;
   estado.margem.erro = null;
   desenhar();
 
-  // A Finances API lista até 100 pedidos embarcados por página (bem mais
-  // rápido que 1 chamada por pedido) — normalmente fecha o período de 30
-  // dias numa chamada só, mas uma janela maior (ex.: alinhada a um relatório
-  // de Ads de 90 dias) pode precisar de mais páginas. nextToken retoma a
-  // página seguinte quando uma conta grande precisar de mais de uma (ver
-  // api/ml-status.js, handleAmazonMargem) — só a 1ª página manda createdAfter,
-  // as seguintes já vêm da própria Amazon com a janela certa.
-  const createdAfterQs = (reiniciando && estado.margem.diasJanelaUsada !== 30)
-    ? `&createdAfter=${encodeURIComponent(new Date(Date.now() - estado.margem.diasJanelaUsada * 86400000).toISOString())}`
-    : '';
-  const qs = estado.margem.nextToken ? `&nextToken=${encodeURIComponent(estado.margem.nextToken)}` : createdAfterQs;
-  const r = await amazonApiFetch(`/api/ml-status?provider=amazon&action=margem${qs}`, 50000);
+  const cache = await amazonApiFetch(`/api/ml-status?provider=amazon&action=margem-cache&dias=${dias}`, 15000);
   estado.margem.carregando = false;
   estado.margem.carregouUmaVez = true;
-  if (!r) {
+  if (!cache) {
     estado.margem.erro = 'Não foi possível calcular a margem agora. Tente de novo em instantes.';
     desenhar();
     return;
   }
-  mesclarBrutoMargem(r.itens || []);
-  estado.margem.itens = derivarItensMargem();
-  estado.margem.pedidosAnalisados += r.pedidosAnalisados || 0;
-  estado.margem.pedidosComErro += r.pedidosComErro || 0;
-  estado.margem.nextToken = r.proximoToken || null;
-  estado.margem.cortado = !!r.cortado;
-  desenhar();
-
-  // Pedido do usuário: não fazer ele clicar em "Continuar carregando" várias
-  // vezes pra fechar os 90 dias — continua sozinho enquanto cortado=true,
-  // igual uma conta grande precisaria de vários cliques manuais antes. O
-  // teto (RODADAS_AUTO_MAX) é só pra não martelar a Amazon pra sempre numa
-  // conta anormalmente grande; passado isso, volta a pedir clique manual em
-  // "Continuar carregando pedidos" (continua de onde parou, nada se perde).
-  if (estado.margem.cortado) {
-    estado.margem.rodadasAuto = (estado.margem.rodadasAuto || 0) + 1;
-    if (estado.margem.rodadasAuto < RODADAS_AUTO_MAX) {
-      await buscarMargem(false);
-      return;
-    }
-  } else {
-    estado.margem.rodadasAuto = 0;
+  if (!cache.pronto) {
+    estado.margem.calculandoEmSegundoPlano = true;
+    estado.margem.erro = cache.erro || null;
+    desenhar();
+    return;
   }
+  estado.margem.calculandoEmSegundoPlano = false;
+  estado.margem.diasJanelaUsada = dias;
+  estado.margem.bruto = {};
+  mesclarBrutoMargem(cache.resumo.itens || []);
+  estado.margem.itens = derivarItensMargem();
+  estado.margem.pedidosAnalisados = cache.resumo.pedidosAnalisados || 0;
+  estado.margem.pedidosComErro = cache.resumo.pedidosComErro || 0;
+  estado.margem.cortado = !!cache.resumo.cortado;
+  desenhar();
 }
 
 // ── Tela ─────────────────────────────────────────────────────────────
@@ -971,7 +938,7 @@ function topoAmazon() {
       h('p', { className: 'amp-topo-sub' }, 'Quanto sobra líquido por produto, depois de taxa, imposto, custo e Ads.')),
     h('div', { className: 'amp-acoes' },
       Button({ variant: 'outline', iconLeft: 'refresh', children: carregando ? 'Atualizando…' : 'Atualizar',
-        disabled: carregando, on: { click: () => { buscarMargem(true); } } })));
+        disabled: carregando, on: { click: () => { buscarMargem(); } } })));
 }
 
 // Card de topo: resumo em 3 números + lista ordenada (pior primeiro) com
@@ -1056,7 +1023,7 @@ function blocoVisaoLiquida() {
         children: `O relatório de Ads carregado cobre ${diasPeriodoAds()} dias, mas o líquido abaixo ainda está rateando com pedidos de ${rotuloJanelaMargem()}. `
           + 'Clique em "Recalcular margem" pra buscar os pedidos na mesma janela do relatório antes de confiar nesse número.',
       }),
-      desalinhado && Button({ variant: 'outline', size: 'sm', children: 'Recalcular margem', on: { click: () => buscarMargem(true) } }),
+      desalinhado && Button({ variant: 'outline', size: 'sm', children: 'Recalcular margem', on: { click: () => buscarMargem() } }),
       h('div', { className: 'amp-numeros' },
         cartaoNumero('Vendas', String(r.vendasTotais)),
         cartaoNumero('Pedidos', String(m.pedidosAnalisados)),
@@ -1226,15 +1193,13 @@ function blocoMargem() {
     },
   });
 
-  const janelaPreview = estado.ads.produtos.length ? rotuloPeriodoAds() : 'últimos 30 dias';
-  const corpo = !m.carregouUmaVez
+  const corpo = m.calculandoEmSegundoPlano
     ? h('div', {},
         h('p', { style: { color: 'var(--text-muted)' } },
-          `Soma o preço e as taxas reais de cada venda dos ${janelaPreview} (Finances API) e agrupa por SKU — cobre só quem já vendeu nesse período, não o catálogo inteiro. Em contas com muito volume continua buscando sozinho até fechar o período inteiro.`),
-        Button({ variant: 'primary', children: 'Calcular margem', disabled: m.carregando, on: { click: () => buscarMargem() } }))
-    : m.carregando
-      ? h('p', { style: { color: 'var(--text-muted)' } },
-          m.pedidosAnalisados > 0 ? `Calculando… ${m.pedidosAnalisados} pedido(s) já analisado(s).` : 'Calculando…')
+          'Calculando os 90 dias completos em segundo plano… Isso roda sozinho a cada 15 minutos. Volte em alguns minutos e clique em Atualizar.'),
+        Button({ variant: 'outline', size: 'sm', children: 'Atualizar', disabled: m.carregando, on: { click: () => buscarMargem() } }))
+    : m.carregando && !m.carregouUmaVez
+      ? h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando…')
       : m.erro
         ? h('div', {}, Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
             Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } }))
@@ -1243,7 +1208,7 @@ function blocoMargem() {
           : h('div', {},
               h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } },
                 `${m.pedidosAnalisados} pedido(s) analisado(s) nos ${rotuloJanelaMargem()}` + (m.pedidosComErro ? `, ${m.pedidosComErro} página(s) com erro` : '')
-                + (m.cortado ? ' — ainda falta processar pedidos do período; clique em "Continuar carregando" pra completar.' : '.')),
+                + (m.cortado ? ' — amostra parcial, o cron em segundo plano ainda está completando o período.' : '.')),
               imposto,
               h('div', { className: 'amp-filtro-margem' }, seletorFaixaMargem()),
               // Pedido do usuário: achar um produto na lista só pelo SKU é fácil
@@ -1280,12 +1245,11 @@ function blocoMargem() {
                       ? `Nenhum produto encontrado para "${estado.ui.filtroMargem}".`
                       : 'Nenhum produto nessa faixa de margem.'),
               m.itens.some((it) => estado.custos[CHAVE_CUSTO(it.sku)] != null) && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.5rem' } },
-                '* ainda sem o gasto de Ads descontado (amostra de pedidos incompleta) — clique em "Continuar carregando pedidos".'),
-              h('div', { style: { marginTop: '0.75rem', display: 'flex', gap: '0.5rem' } },
                 m.cortado
-                  ? Button({ variant: 'primary', size: 'sm', children: 'Continuar carregando pedidos', disabled: m.carregando, on: { click: () => buscarMargem(false) } })
-                  : Button({ variant: 'outline', size: 'sm', children: 'Recalcular', disabled: m.carregando, on: { click: () => buscarMargem(true) } }),
-                m.cortado && Button({ variant: 'outline', size: 'sm', children: 'Recomeçar do zero', disabled: m.carregando, on: { click: () => buscarMargem(true) } })));
+                  ? '* amostra parcial — o cron em segundo plano ainda está completando os 90 dias, tente de novo em instantes.'
+                  : '* já descontando Ads, no período PRÓPRIO do painel de Patrocinados (pode não ser o mesmo período de vendas escolhido acima).'),
+              h('div', { style: { marginTop: '0.75rem' } },
+                Button({ variant: 'outline', size: 'sm', children: 'Recalcular', disabled: m.carregando, on: { click: () => buscarMargem() } })));
 
   // Recolhido por padrão — "estou perdendo dinheiro?" já é respondido pelo
   // card "Quanto está sobrando líquido" acima; cadastrar custo é uma ação

@@ -356,6 +356,241 @@ async function handleAmazonMargem(req, res, userId) {
     });
 }
 
+// ── Margem da Amazon e da Shopee pré-calculada em segundo plano ─────────
+//
+// handleAmazonMargem/handleShopeeMargem (acima e abaixo) recalculam tudo do
+// zero toda vez que a tela abre — na Amazon isso já leva até ~35s, e na
+// Shopee (uma chamada de escrow POR PEDIDO) pode levar bem mais, com várias
+// rodadas automáticas no front. Um cron (GitHub Actions a cada 15 min, ver
+// handleMargemCron) roda o mesmo cálculo em segundo plano, guarda pronto
+// numa tabela (margem_cache, uma linha por usuário e por plataforma — ver
+// supabase/margem_cache.sql) e deixa cada item com um balde por dia
+// (porDia), pro mesmo truque do Mercado Livre: qualquer período de 7 a 90
+// dias é um recorte instantâneo do cache de 90 dias, sem reler a API de
+// novo. action=margem-cache lê; se ainda não tiver nada pronto, a tela cai
+// de volta no cálculo ao vivo de sempre.
+const MARGEM_CRON_DIAS = 90;
+const MARGEM_CRON_ORCAMENTO_GERAL_MS = 55000; // rodada inteira (Amazon + Shopee), dentro dos 60s da function
+const MARGEM_CRON_ORCAMENTO_POR_USUARIO_MS = 25000; // por usuário, por tick — as duas plataformas dividem a mesma rodada
+const MARGEM_CRON_REFRESH_MS = 20 * 60 * 1000; // não recomeça um resumo com menos de 20 min
+
+/** Dia no calendário de Brasília ("AAAA-MM-DD"): o vendedor conta o dia dele. */
+function diaBrasilia(quando) {
+    return new Date(quando).toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+}
+function somarDiasIso(dia, n) {
+    return new Date(Date.parse(`${dia}T12:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+}
+
+async function lerMargemCache(userId, plataforma) {
+    const { data, error } = await supabaseAdmin
+        .from('margem_cache')
+        .select('resumo, resumo_em, fase, erro')
+        .eq('user_id', userId)
+        .eq('plataforma', plataforma)
+        .maybeSingle();
+    if (error) throw new Error(error.message);
+    return data;
+}
+
+async function salvarMargemCache(userId, plataforma, campos) {
+    await supabaseAdmin.from('margem_cache').upsert({
+        user_id: userId, plataforma, atualizado_em: new Date().toISOString(), ...campos,
+    }, { onConflict: 'user_id,plataforma' });
+}
+
+/**
+ * Um passo do pré-cálculo da margem da Amazon: igual ao handleAmazonMargem
+ * de cima, mas paginando sozinho (sem depender da tela clicar "Continuar")
+ * e guardando um balde por dia (porDia) em cada SKU, usando o PostedDate de
+ * cada ShipmentEvent — é o que deixa fatiarMargemCacheAmazon recortar
+ * qualquer período sem nova chamada à Finances API.
+ */
+async function cicloMargemCronAmazon(userId, orcamentoMs) {
+    const inicioTick = Date.now();
+    const linha = await lerMargemCache(userId, 'amazon');
+
+    let progresso = linha && linha.fase ? linha.progresso : null;
+    if (!progresso) {
+        if (linha && linha.resumo_em && Date.now() - new Date(linha.resumo_em).getTime() < MARGEM_CRON_REFRESH_MS) {
+            return 'resumo ainda fresco, nada a fazer';
+        }
+        progresso = {
+            porSku: {}, nextToken: null, eventosProcessados: 0, paginasComErro: 0,
+            de: new Date(Date.now() - MARGEM_CRON_DIAS * 86400000).toISOString(),
+            ate: new Date(Date.now() - 2 * 60000).toISOString(),
+        };
+    }
+
+    let terminou = false;
+    let desistiu = false;
+    do {
+        if (Date.now() - inicioTick > orcamentoMs) break;
+
+        const params = new URLSearchParams({ MaxResultsPerPage: String(AMAZON_MARGEM_RESULTADOS_POR_PAGINA) });
+        if (progresso.nextToken) params.set('NextToken', progresso.nextToken);
+        else { params.set('PostedAfter', progresso.de); params.set('PostedBefore', progresso.ate); }
+
+        let resp = await amazonFetch(userId, `/finances/v0/financialEvents?${params.toString()}`);
+        if (resp.status === 429) {
+            await esperar(AMAZON_MARGEM_PAUSA_MS);
+            resp = await amazonFetch(userId, `/finances/v0/financialEvents?${params.toString()}`);
+        }
+        if (!resp.ok) {
+            progresso.paginasComErro += 1;
+            // Erro bem no início (nada ainda acumulado) é desconexão de
+            // verdade — registra o erro e tenta de novo no próximo tick, sem
+            // fechar um resumo vazio.
+            if (progresso.eventosProcessados === 0 && !progresso.nextToken) {
+                await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: await resp.text() });
+                return 'erro na primeira página, tenta de novo no próximo ciclo';
+            }
+            // No meio da varredura: desiste do resto do período, mas fecha
+            // com o que já tem em vez de travar pra sempre nesta página.
+            desistiu = true;
+            terminou = true;
+            break;
+        }
+
+        const data = await resp.json();
+        const payload = data.payload || {};
+        const shipments = (payload.FinancialEvents && payload.FinancialEvents.ShipmentEventList) || [];
+        progresso.eventosProcessados += shipments.length;
+        shipments.forEach((shipment) => {
+            const dia = shipment.PostedDate ? diaBrasilia(shipment.PostedDate) : null;
+            (shipment.ShipmentItemList || []).forEach((item) => {
+                const sku = item.SellerSKU;
+                if (!sku) return;
+                const qtd = Number(item.QuantityShipped) || 1;
+                const receitaItem = (item.ItemChargeList || [])
+                    .filter((c) => c.ChargeType === 'Principal')
+                    .reduce((soma, c) => soma + (Number(c.ChargeAmount && c.ChargeAmount.CurrencyAmount) || 0), 0);
+                let taxasItem = 0;
+                let moeda = null;
+                const porTipoItem = {};
+                (item.ItemFeeList || []).forEach((fee) => {
+                    if (fee.FeeAmount && typeof fee.FeeAmount.CurrencyAmount !== 'undefined') {
+                        const valor = Math.abs(Number(fee.FeeAmount.CurrencyAmount) || 0);
+                        const tipo = fee.FeeType || 'Outra';
+                        taxasItem += valor;
+                        porTipoItem[tipo] = (porTipoItem[tipo] || 0) + valor;
+                        moeda = moeda || fee.FeeAmount.CurrencyCode;
+                    }
+                });
+                if (!progresso.porSku[sku]) progresso.porSku[sku] = { sku, unidades: 0, receita: 0, taxas: 0, porTipo: {}, moeda: null, pedidos: 0, porDia: {} };
+                const linha2 = progresso.porSku[sku];
+                linha2.unidades += qtd;
+                linha2.receita += receitaItem;
+                linha2.taxas += taxasItem;
+                linha2.moeda = linha2.moeda || moeda;
+                linha2.pedidos += 1;
+                Object.entries(porTipoItem).forEach(([tipo, valor]) => {
+                    linha2.porTipo[tipo] = (linha2.porTipo[tipo] || 0) + valor;
+                });
+                if (dia) {
+                    const bucket = linha2.porDia[dia] || (linha2.porDia[dia] = { unidades: 0, receita: 0, taxas: 0, porTipo: {} });
+                    bucket.unidades += qtd;
+                    bucket.receita += receitaItem;
+                    bucket.taxas += taxasItem;
+                    Object.entries(porTipoItem).forEach(([tipo, valor]) => {
+                        bucket.porTipo[tipo] = (bucket.porTipo[tipo] || 0) + valor;
+                    });
+                }
+            });
+        });
+
+        progresso.nextToken = payload.NextToken || null;
+        if (!progresso.nextToken) { terminou = true; break; }
+        await esperar(AMAZON_MARGEM_PAUSA_MS);
+    } while (progresso.nextToken);
+
+    if (!terminou) {
+        await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: null });
+        return `parcial: ${progresso.eventosProcessados} evento(s), continua no próximo ciclo`;
+    }
+
+    let asinPorSku = {};
+    let tituloPorSku = {};
+    try {
+        const { data: perfilAsin } = await supabaseAdmin.from('profiles').select('amazon_catalog_items').eq('id', userId).maybeSingle();
+        for (const it of (perfilAsin && perfilAsin.amazon_catalog_items) || []) {
+            if (it.sku && it.asin) asinPorSku[it.sku] = it.asin;
+            if (it.sku && it.titulo) tituloPorSku[it.sku] = it.titulo;
+        }
+    } catch (e) { /* sem cache, item fica sem link e sem nome */ }
+
+    const itens = Object.values(progresso.porSku)
+        .map((it) => ({
+            sku: it.sku, unidades: it.unidades, receita: it.receita, taxas: it.taxas, porTipo: it.porTipo,
+            moeda: it.moeda, pedidos: it.pedidos, porDia: it.porDia,
+            asin: asinPorSku[normalizarSkuAmazon(it.sku)] || null,
+            titulo: tituloPorSku[normalizarSkuAmazon(it.sku)] || null,
+        }))
+        .sort((a, b) => b.unidades - a.unidades);
+
+    const resumoFinal = {
+        periodo: { de: progresso.de, ate: progresso.ate, dias: MARGEM_CRON_DIAS },
+        itens, pedidosAnalisados: progresso.eventosProcessados, pedidosComErro: progresso.paginasComErro,
+        cortado: desistiu,
+    };
+    await salvarMargemCache(userId, 'amazon', { resumo: resumoFinal, resumo_em: new Date().toISOString(), fase: null, progresso: null, erro: null });
+    return `resumo completo: ${itens.length} SKU(s), ${progresso.eventosProcessados} evento(s)`;
+}
+
+/**
+ * Recorta o cache de 90 dias da Amazon pro período pedido, somando só os
+ * dias que interessam de cada SKU (porDia) — mesma ideia do
+ * fatiarResumoCache do Mercado Livre (ver api/ml-market.js).
+ */
+function fatiarMargemCacheAmazon(resumoCompleto, diasSolicitados) {
+    if (diasSolicitados >= resumoCompleto.periodo.dias) return resumoCompleto;
+
+    const ate = diaBrasilia(resumoCompleto.periodo.ate);
+    const de = somarDiasIso(ate, -(diasSolicitados - 1));
+    const dentroDoPeriodo = (dia) => dia >= de && dia <= ate;
+
+    const itens = [];
+    for (const it of resumoCompleto.itens) {
+        let unidades = 0;
+        let receita = 0;
+        let taxas = 0;
+        const porTipo = {};
+        for (const [dia, b] of Object.entries(it.porDia || {})) {
+            if (!dentroDoPeriodo(dia)) continue;
+            unidades += b.unidades;
+            receita += b.receita;
+            taxas += b.taxas;
+            Object.entries(b.porTipo || {}).forEach(([tipo, valor]) => {
+                porTipo[tipo] = (porTipo[tipo] || 0) + valor;
+            });
+        }
+        if (unidades <= 0) continue; // sem venda neste período menor — não aparece
+        itens.push({ ...it, unidades, receita, taxas, porTipo });
+    }
+    itens.sort((a, b) => b.unidades - a.unidades);
+
+    return {
+        ...resumoCompleto,
+        periodo: { de, ate, dias: diasSolicitados },
+        itens,
+    };
+}
+
+async function handleAmazonMargemCache(req, res, userId) {
+    const linha = await lerMargemCache(userId, 'amazon');
+    if (!linha || !linha.resumo) {
+        return res.json({ pronto: false, calculando: !!(linha && linha.fase), erro: (linha && linha.erro) || null });
+    }
+    const dias = Math.min(90, Math.max(7, Number(req.query.dias) || linha.resumo.periodo.dias));
+    res.json({
+        pronto: true,
+        resumo: fatiarMargemCacheAmazon(linha.resumo, dias),
+        resumoEm: linha.resumo_em,
+        calculando: !!linha.fase,
+        erro: linha.erro || null,
+    });
+}
+
 // Monitoramento de promoções (Selling Partner API Promotions, versão
 // 2025-12-01) — mesma ideia da aba de promoções do Mercado Livre: mostrar o
 // que está em vigor e o que já terminou, pra saber quando criar a próxima.
@@ -1268,13 +1503,14 @@ async function handleAmazonPromocaoItens(req, res, userId) {
 async function tratarAmazon(req, res) {
     if (req.method === 'POST') return await disconnectAmazon(req, res);
 
-    if (req.query.action === 'pedidos' || req.query.action === 'pedidos-recentes' || req.query.action === 'financas' || req.query.action === 'margem' || req.query.action === 'promocoes' || req.query.action === 'promocao-itens' || req.query.action === 'devolucoes' || req.query.action === 'cancelamentos' || req.query.action === 'devolucoes-relatorio') {
+    if (req.query.action === 'pedidos' || req.query.action === 'pedidos-recentes' || req.query.action === 'financas' || req.query.action === 'margem' || req.query.action === 'margem-cache' || req.query.action === 'promocoes' || req.query.action === 'promocao-itens' || req.query.action === 'devolucoes' || req.query.action === 'cancelamentos' || req.query.action === 'devolucoes-relatorio') {
         const userId = await requireAccess(req, res);
         if (!userId) return;
         try {
             if (req.query.action === 'pedidos') return await handleAmazonPedidos(req, res, userId);
             if (req.query.action === 'pedidos-recentes') return await handleAmazonPedidosRecentes(req, res, userId);
             if (req.query.action === 'margem') return await handleAmazonMargem(req, res, userId);
+            if (req.query.action === 'margem-cache') return await handleAmazonMargemCache(req, res, userId);
             if (req.query.action === 'promocoes') return await handleAmazonPromocoes(req, res, userId);
             if (req.query.action === 'promocao-itens') return await handleAmazonPromocaoItens(req, res, userId);
             if (req.query.action === 'devolucoes') return await handleAmazonDevolucoes(req, res, userId);
@@ -2110,6 +2346,267 @@ async function handleShopeeMargem(req, res, userId) {
     });
 }
 
+/**
+ * Um passo do pré-cálculo da margem da Shopee: mesma lógica do
+ * handleShopeeMargem de cima (uma chamada de escrow por pedido, por isso o
+ * orçamento de tempo), mas continuando sozinho entre ticks do cron — sem
+ * depender da tela pedir "Continuar" — e guardando um balde por dia
+ * (porDia) em cada produto, pelo create_time do pedido, pra
+ * fatiarMargemCacheShopee recortar qualquer período sem reler a Shopee.
+ */
+async function cicloMargemCronShopee(userId, orcamentoMs) {
+    const inicioTick = Date.now();
+    const linha = await lerMargemCache(userId, 'shopee');
+
+    let progresso = linha && linha.fase ? linha.progresso : null;
+    if (!progresso) {
+        if (linha && linha.resumo_em && Date.now() - new Date(linha.resumo_em).getTime() < MARGEM_CRON_REFRESH_MS) {
+            return 'resumo ainda fresco, nada a fazer';
+        }
+        const ate = Math.floor(Date.now() / 1000);
+        progresso = {
+            porItem: {}, de: ate - MARGEM_CRON_DIAS * 86400, ate, proximoAte: ate,
+            pedidosProcessados: 0, pedidosComErro: 0, adsBuscado: false, ads: null,
+        };
+    }
+
+    // Anúncios uma vez só por ciclo (não por tick): é uma busca pesada à
+    // parte (campanhas → produtos → desempenho diário), e o gasto é do
+    // período inteiro, não de uma fatia de pedidos.
+    if (!progresso.adsBuscado) {
+        try {
+            progresso.ads = await gastoAdsPorItemShopee(userId, progresso.de, progresso.ate);
+        } catch (e) { progresso.ads = null; }
+        progresso.adsBuscado = true;
+    }
+
+    const CONTAM_COMO_VENDA = new Set(['READY_TO_SHIP', 'PROCESSED', 'SHIPPED', 'COMPLETED']);
+    const registrar = (itemId, nome) => {
+        if (!progresso.porItem[itemId]) {
+            progresso.porItem[itemId] = { id: itemId, nome: nome || null, sku: null, unidades: 0, unidadesComTaxa: 0, receita: 0, taxas: 0, porTipo: {}, pedidos: 0, moeda: null, porDia: {} };
+        }
+        if (nome && !progresso.porItem[itemId].nome) progresso.porItem[itemId].nome = nome;
+        return progresso.porItem[itemId];
+    };
+    const bucketDoDia = (linha2, dia) => {
+        if (!dia) return null;
+        return linha2.porDia[dia] || (linha2.porDia[dia] = { unidades: 0, receita: 0, taxas: 0, unidadesComTaxa: 0 });
+    };
+
+    let terminou = false;
+    while (!terminou) {
+        if (Date.now() - inicioTick > orcamentoMs) break;
+
+        const fimJanela = progresso.proximoAte;
+        const inicioJanela = Math.max(progresso.de, fimJanela - SHOPEE_JANELA_PEDIDOS_DIAS * 86400);
+        const orderSns = await listarPedidosShopee(userId, inicioJanela, fimJanela);
+        const detalhes = await detalharPedidosShopee(userId, [...new Set(orderSns)]);
+        const vendas = detalhes
+            .filter((o) => CONTAM_COMO_VENDA.has(o.order_status))
+            .sort((a, b) => (numShopee(b.create_time) || 0) - (numShopee(a.create_time) || 0));
+
+        let paradaPorOrcamento = false;
+        for (const o of vendas) {
+            if (Date.now() - inicioTick > orcamentoMs) {
+                progresso.proximoAte = (numShopee(o.create_time) || inicioJanela) + 1;
+                paradaPorOrcamento = true;
+                break;
+            }
+
+            const dia = diaBrasilia((numShopee(o.create_time) || 0) * 1000);
+            const linhasPedido = [];
+            for (const it of o.item_list || []) {
+                if (!it.item_id) continue;
+                const qtd = numShopee(it.model_quantity_purchased) || 0;
+                const precoUn = numShopee(it.model_discounted_price) ?? numShopee(it.model_original_price) ?? 0;
+                linhasPedido.push({ itemId: String(it.item_id), nome: it.item_name || null, qtd, receita: precoUn * qtd });
+            }
+            if (linhasPedido.length === 0) continue;
+            const receitaPedido = linhasPedido.reduce((soma, l) => soma + l.receita, 0);
+
+            let taxasPedido = null;
+            let taxasPorTipoPedido = null;
+            let moedaPedido = o.currency || null;
+            try {
+                const resp = await shopeeFetch(userId, `/api/v2/payment/get_escrow_detail?order_sn=${encodeURIComponent(o.order_sn)}`);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (!data.error) {
+                        const renda = (data.response && data.response.order_income) || {};
+                        const detalhe = detalharTaxasShopee(renda);
+                        taxasPedido = detalhe.total;
+                        taxasPorTipoPedido = detalhe.porTipo;
+                        moedaPedido = renda.currency || moedaPedido;
+                        for (const it of renda.items || []) {
+                            if (!it || !it.item_id) continue;
+                            const extra = Math.abs(numShopee(it.ams_commission_fee) || 0);
+                            if (extra > 0) {
+                                const linha2 = registrar(String(it.item_id), it.item_name);
+                                linha2.taxas += extra;
+                                linha2.porTipo.ams_commission_fee = (linha2.porTipo.ams_commission_fee || 0) + extra;
+                                const bucket = bucketDoDia(linha2, dia);
+                                if (bucket) bucket.taxas += extra;
+                            }
+                        }
+                        progresso.pedidosProcessados += 1;
+                    } else { progresso.pedidosComErro += 1; }
+                } else { progresso.pedidosComErro += 1; }
+            } catch (e) { progresso.pedidosComErro += 1; }
+
+            for (const l of linhasPedido) {
+                const linha2 = registrar(l.itemId, l.nome);
+                linha2.unidades += l.qtd;
+                linha2.receita += l.receita;
+                linha2.pedidos += 1;
+                linha2.moeda = linha2.moeda || moedaPedido;
+                const bucket = bucketDoDia(linha2, dia);
+                if (bucket) { bucket.unidades += l.qtd; bucket.receita += l.receita; }
+                if (taxasPedido != null && receitaPedido > 0) {
+                    const fatia = l.receita / receitaPedido;
+                    linha2.taxas += taxasPedido * fatia;
+                    for (const [tipo, valor] of Object.entries(taxasPorTipoPedido || {})) {
+                        linha2.porTipo[tipo] = (linha2.porTipo[tipo] || 0) + valor * fatia;
+                    }
+                    linha2.unidadesComTaxa += l.qtd;
+                    if (bucket) bucket.unidadesComTaxa += l.qtd;
+                }
+            }
+        }
+
+        if (paradaPorOrcamento) break;
+        // Esta janela fechou inteira: a próxima começa onde esta terminou.
+        progresso.proximoAte = inicioJanela;
+        if (progresso.proximoAte <= progresso.de) { terminou = true; break; }
+    }
+
+    if (!terminou) {
+        await salvarMargemCache(userId, 'shopee', { fase: 'pedidos', progresso, erro: null });
+        return `parcial: ${progresso.pedidosProcessados} pedido(s), continua no próximo ciclo`;
+    }
+
+    // Produto que só gastou com anúncio e não vendeu também precisa
+    // aparecer: é prejuízo puro, e some se a lista sair só das vendas.
+    if (progresso.ads) {
+        for (const [itemId, dados] of Object.entries(progresso.ads.porItem || {})) {
+            if (dados.gasto > 0 && !progresso.porItem[itemId]) registrar(itemId, (progresso.ads.nomePorItem && progresso.ads.nomePorItem[itemId]) || null);
+        }
+    }
+
+    const semNome = Object.values(progresso.porItem).filter((p) => !p.nome).map((p) => p.id).slice(0, 50);
+    if (semNome.length > 0) {
+        try {
+            const resp = await shopeeFetch(userId, `/api/v2/product/get_item_base_info?item_id_list=${semNome.join(',')}`);
+            if (resp.ok) {
+                const data = await resp.json();
+                for (const it of (data.response && data.response.item_list) || []) {
+                    if (it && it.item_id && progresso.porItem[String(it.item_id)]) {
+                        progresso.porItem[String(it.item_id)].nome = it.item_name || progresso.porItem[String(it.item_id)].nome;
+                        progresso.porItem[String(it.item_id)].sku = it.item_sku || null;
+                    }
+                }
+            }
+        } catch (e) { /* sem nome a tela mostra o id, não é motivo pra falhar */ }
+    }
+
+    let linkShopId = null;
+    try { ({ shopId: linkShopId } = await getShopeeToken(userId)); } catch (e) { /* sem shop_id, item fica sem link */ }
+    const itens = Object.values(progresso.porItem).map((it) => ({
+        ...it,
+        link: linkShopId ? `https://shopee.com.br/product/${linkShopId}/${it.id}` : null,
+    }));
+
+    const resumoFinal = {
+        periodo: { de: progresso.de, ate: progresso.ate, dias: MARGEM_CRON_DIAS },
+        itens,
+        adsPorItem: progresso.ads ? progresso.ads.porItem : null,
+        ads: progresso.ads ? {
+            disponivel: !!progresso.ads.disponivel,
+            motivo: progresso.ads.motivo || null,
+            campanhas: progresso.ads.campanhas || 0,
+            campanhasComGasto: progresso.ads.campanhasComGasto || 0,
+            comItemId: progresso.ads.comItemId || 0,
+            gastoLoja: progresso.ads.gastoLoja != null ? progresso.ads.gastoLoja : null,
+        } : null,
+        pedidosAnalisados: progresso.pedidosProcessados,
+        pedidosComErro: progresso.pedidosComErro,
+        cortado: false,
+    };
+    await salvarMargemCache(userId, 'shopee', { resumo: resumoFinal, resumo_em: new Date().toISOString(), fase: null, progresso: null, erro: null });
+    return `resumo completo: ${itens.length} produto(s), ${progresso.pedidosProcessados} pedido(s)`;
+}
+
+/**
+ * Recorta o cache de 90 dias da Shopee pro período pedido, somando só os
+ * dias que interessam de cada produto (porDia) — mesma ideia do
+ * fatiarMargemCacheAmazon. O gasto com anúncios não tem balde por dia (a
+ * busca já é pesada o bastante só pra 90 dias inteiros — ver
+ * cicloMargemCronShopee): é escalado proporcionalmente pela fração de dias
+ * pedida, igual o fatorJanela que a Amazon já usa pro mesmo descompasso.
+ */
+function fatiarMargemCacheShopee(resumoCompleto, diasSolicitados) {
+    if (diasSolicitados >= resumoCompleto.periodo.dias) return resumoCompleto;
+
+    const ateIso = diaBrasilia(resumoCompleto.periodo.ate * 1000);
+    const deIso = somarDiasIso(ateIso, -(diasSolicitados - 1));
+    const dentroDoPeriodo = (dia) => dia >= deIso && dia <= ateIso;
+
+    const itens = [];
+    for (const it of resumoCompleto.itens) {
+        let unidades = 0;
+        let receita = 0;
+        let taxas = 0;
+        let unidadesComTaxa = 0;
+        for (const b of Object.entries(it.porDia || {}).filter(([dia]) => dentroDoPeriodo(dia)).map(([, v]) => v)) {
+            unidades += b.unidades;
+            receita += b.receita;
+            taxas += b.taxas;
+            unidadesComTaxa += b.unidadesComTaxa;
+        }
+        if (unidades <= 0) continue; // sem venda neste período menor — não aparece
+        // porTipo não tem balde por dia: rateia pela mesma fração das taxas
+        // totais, só pra manter o detalhamento proporcional ao que sobrou.
+        const fracaoTaxas = it.taxas > 0 ? taxas / it.taxas : 0;
+        const porTipo = {};
+        Object.entries(it.porTipo || {}).forEach(([tipo, valor]) => { porTipo[tipo] = valor * fracaoTaxas; });
+        itens.push({ ...it, unidades, receita, taxas, unidadesComTaxa, porTipo });
+    }
+    itens.sort((a, b) => b.unidades - a.unidades);
+
+    const fracaoDias = diasSolicitados / resumoCompleto.periodo.dias;
+    const adsPorItem = resumoCompleto.adsPorItem
+        ? Object.fromEntries(Object.entries(resumoCompleto.adsPorItem).map(([id, a]) => [id, {
+            ...a, gasto: a.gasto * fracaoDias, cliques: a.cliques * fracaoDias, impressoes: a.impressoes * fracaoDias, gmv: a.gmv * fracaoDias,
+        }]))
+        : null;
+    const ads = resumoCompleto.ads
+        ? { ...resumoCompleto.ads, gastoLoja: resumoCompleto.ads.gastoLoja != null ? resumoCompleto.ads.gastoLoja * fracaoDias : null }
+        : null;
+
+    return {
+        ...resumoCompleto,
+        // de/ate continuam em epoch-segundos, mesmo formato que
+        // handleShopeeMargem sempre devolveu (deIso/ateIso acima são só pra
+        // bater com as chaves "AAAA-MM-DD" do porDia).
+        periodo: { de: resumoCompleto.periodo.ate - diasSolicitados * 86400, ate: resumoCompleto.periodo.ate, dias: diasSolicitados },
+        itens, adsPorItem, ads,
+    };
+}
+
+async function handleShopeeMargemCache(req, res, userId) {
+    const linha = await lerMargemCache(userId, 'shopee');
+    if (!linha || !linha.resumo) {
+        return res.json({ pronto: false, calculando: !!(linha && linha.fase), erro: (linha && linha.erro) || null });
+    }
+    const dias = Math.min(90, Math.max(7, Number(req.query.dias) || linha.resumo.periodo.dias));
+    res.json({
+        pronto: true,
+        resumo: fatiarMargemCacheShopee(linha.resumo, dias),
+        resumoEm: linha.resumo_em,
+        calculando: !!linha.fase,
+        erro: linha.erro || null,
+    });
+}
+
 async function tratarShopee(req, res) {
     if (req.method === 'POST') {
         const userId = await getVerifiedUserId(req);
@@ -2117,7 +2614,7 @@ async function tratarShopee(req, res) {
         return await disconnectShopee(req, res, userId);
     }
 
-    if (['pedidos', 'produtos', 'financas', 'resumo', 'margem'].includes(req.query.action)) {
+    if (['pedidos', 'produtos', 'financas', 'resumo', 'margem', 'margem-cache'].includes(req.query.action)) {
         const userId = await requireAccess(req, res);
         if (!userId) return;
         try {
@@ -2125,6 +2622,7 @@ async function tratarShopee(req, res) {
             if (req.query.action === 'produtos') return await handleShopeeProdutos(req, res, userId);
             if (req.query.action === 'financas') return await handleShopeeFinancas(req, res, userId);
             if (req.query.action === 'margem') return await handleShopeeMargem(req, res, userId);
+            if (req.query.action === 'margem-cache') return await handleShopeeMargemCache(req, res, userId);
             return await handleShopeeResumo(req, res, userId);
         } catch (err) {
             return res.status(500).json({ error: err.message });
@@ -2646,6 +3144,52 @@ async function tratarCustosSku(req, res) {
     }
 }
 
+// Chamado pelo GitHub Actions a cada 15 min (x-cron-secret) — pré-calcula a
+// margem da Amazon e da Shopee em segundo plano (ver cicloMargemCronAmazon/
+// cicloMargemCronShopee acima), uma de cada vez, dividindo o mesmo orçamento
+// de 55s. Um usuário que não termine num tick continua no próximo, 15 min
+// depois — exatamente como o resumo de 90 dias do Mercado Livre.
+async function handleMargemCron(res) {
+    const inicio = Date.now();
+    const resultados = [];
+
+    const { data: perfisAmazon, error: erroAmazon } = await supabaseAdmin
+        .from('profiles').select('id').not('amazon_refresh_token', 'is', null);
+    if (erroAmazon) return res.status(500).json({ error: erroAmazon.message });
+    for (const perfil of perfisAmazon || []) {
+        if (Date.now() - inicio > MARGEM_CRON_ORCAMENTO_GERAL_MS) {
+            resultados.push({ usuario: perfil.id.slice(0, 8), plataforma: 'amazon', status: 'pulado (tempo da rodada esgotado)' });
+            continue;
+        }
+        try {
+            const status = await cicloMargemCronAmazon(perfil.id, MARGEM_CRON_ORCAMENTO_POR_USUARIO_MS);
+            resultados.push({ usuario: perfil.id.slice(0, 8), plataforma: 'amazon', status });
+        } catch (err) {
+            await salvarMargemCache(perfil.id, 'amazon', { erro: err.message });
+            resultados.push({ usuario: perfil.id.slice(0, 8), plataforma: 'amazon', status: `erro: ${err.message}` });
+        }
+    }
+
+    const { data: perfisShopee, error: erroShopee } = await supabaseAdmin
+        .from('profiles').select('id').not('shopee_access_token', 'is', null);
+    if (erroShopee) return res.status(500).json({ error: erroShopee.message });
+    for (const perfil of perfisShopee || []) {
+        if (Date.now() - inicio > MARGEM_CRON_ORCAMENTO_GERAL_MS) {
+            resultados.push({ usuario: perfil.id.slice(0, 8), plataforma: 'shopee', status: 'pulado (tempo da rodada esgotado)' });
+            continue;
+        }
+        try {
+            const status = await cicloMargemCronShopee(perfil.id, MARGEM_CRON_ORCAMENTO_POR_USUARIO_MS);
+            resultados.push({ usuario: perfil.id.slice(0, 8), plataforma: 'shopee', status });
+        } catch (err) {
+            await salvarMargemCache(perfil.id, 'shopee', { erro: err.message });
+            resultados.push({ usuario: perfil.id.slice(0, 8), plataforma: 'shopee', status: `erro: ${err.message}` });
+        }
+    }
+
+    res.json({ ok: true, resultados });
+}
+
 // GET  -> status da conexao com o Mercado Livre
 // POST -> desconecta (apaga os tokens salvos)
 // Junto num arquivo so porque o plano Hobby da Vercel limita a 12 funcoes
@@ -2655,6 +3199,15 @@ module.exports = async (req, res) => {
     // um 304 (Not Modified) sem corpo — e `!resp.ok` no front trata 304 como
     // falha, fazendo a tela achar que não está conectado mesmo estando.
     res.setHeader('Cache-Control', 'no-store');
+
+    if (req.query && req.query.provider === 'margem-cron') {
+        const cronSecret = req.headers['x-cron-secret'];
+        if (!process.env.CRON_SECRET || !safeEqualAds(cronSecret, process.env.CRON_SECRET)) {
+            return res.status(403).json({ error: 'Invalid cron secret.' });
+        }
+        if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed.' });
+        return await handleMargemCron(res);
+    }
 
     if (req.query && req.query.provider === 'shopee') {
         return await tratarShopee(req, res);
