@@ -1057,6 +1057,12 @@ function modalDetalheTaxa() {
         { forte: true, total: true, sufixo: margemPct(c.lucroPct), cor: lucroPositivo ? 'var(--success)' : 'var(--danger)' })),
     amostraIncompleta && h('p', { style: { color: 'var(--warning)', fontSize: '0.8rem', marginTop: '1rem' } },
       `"Unidades" ainda é uma amostra parcial dos pedidos do período — clique em "Continuar carregando pedidos" até completar, senão o gasto de Ads rateado por unidade fica inflado.`),
+    // Sem essa linha, "cadê o gasto de Ads desse produto?" parecia bug — era
+    // só um SKU sem nenhuma campanha anunciando ele no período do relatório.
+    !temAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
+      estado.ads.produtos.length === 0
+        ? 'Nenhum relatório de Ads carregado ainda — envie o CSV em "Ver gasto por produto/campanha" pra ver o gasto de anúncio aqui também.'
+        : `Sem gasto de Ads registrado pra esse SKU nos ${rotuloPeriodoAds()} do relatório carregado.`),
     temAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
       `Nesse SKU, Ads gerou ${dinheiro(c.vendasAdsPeriodo, it.moeda)} em vendas atribuídas e ${c.pedidosAdsPeriodo} pedido(s) (${rotuloPeriodoAds()}) por ${dinheiro(c.gastoAdsPeriodo, it.moeda)} de gasto — ACOS de ${acos(c.gastoAdsPeriodo, c.vendasAdsPeriodo)}.`),
     // TACOS = gasto de Ads ÷ venda TOTAL do SKU (toda origem, não só o clique
