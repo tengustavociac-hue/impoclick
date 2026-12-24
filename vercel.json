@@ -3,7 +3,8 @@
     { "source": "/privacidade", "destination": "/privacidade.html" }
   ],
   "functions": {
-    "api/ml-status.js": { "maxDuration": 60 }
+    "api/ml-status.js": { "maxDuration": 60 },
+    "api/ml-market.js": { "maxDuration": 60 }
   },
   "headers": [
     {

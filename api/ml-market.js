@@ -1172,10 +1172,15 @@ const RESUMO_VERSAO = 3;
 
 const RESUMO_DIAS_PADRAO = 30;
 const RESUMO_PEDIDOS_POR_PAGINA = 50;
-// 1.000 pedidos por período (20 páginas de 50). Cada período tem esse limite
-// para si; acima disso o resumo avisa na tela que é amostra, em vez de estourar
-// o tempo da função.
-const RESUMO_PEDIDOS_PAGINAS = 20;
+// 2.000 pedidos por período (40 páginas de 50) — teto alto o bastante pra uma
+// conta de bom volume fechar os 90 dias sem amostra parcial. Cada período
+// (atual e anterior) tem esse limite pra si. Na prática quem trava primeiro é
+// o orçamento de tempo abaixo (RESUMO_PEDIDOS_ORCAMENTO_MS): a function tem
+// maxDuration de 60s (ver vercel.json) e o resumo ainda faz outras chamadas
+// depois de buscar os pedidos — por isso o corte por tempo, não só por página,
+// e por isso ele é bem mais curto que os 60s inteiros.
+const RESUMO_PEDIDOS_PAGINAS = 40;
+const RESUMO_PEDIDOS_ORCAMENTO_MS = 25000;
 // Estoque em risco: dias que o estoque atual dura no ritmo de venda do período.
 const RESUMO_DIAS_ESTOQUE_RISCO = 7;
 // Quantos anúncios entram na tabela (e recebem comissão, frete e visitas) e
@@ -1237,8 +1242,15 @@ async function pedidosDoPeriodo(userId, mlUserId, de, ate, detalhado) {
     let votosPorUnidade = 0;
     let votosPorLinha = 0;
     const linhasDeTaxa = [];
+    const inicio = Date.now();
 
     for (let pagina = 0; pagina < RESUMO_PEDIDOS_PAGINAS; pagina += 1) {
+        // Corte por tempo, não só por página: período de 90 dias numa conta
+        // de muito volume pode não caber nas RESUMO_PEDIDOS_PAGINAS dentro do
+        // tempo que sobra pro resto do handleResumo (detalhe dos itens,
+        // estoque, frete...) — melhor parar aqui e avisar "amostra parcial"
+        // do que arriscar a function inteira ser encerrada sem responder nada.
+        if (Date.now() - inicio > RESUMO_PEDIDOS_ORCAMENTO_MS) { parcial = true; break; }
         const qs = `seller=${mlUserId}&order.status=paid`
             + `&order.date_created.from=${de}T00:00:00.000-03:00&order.date_created.to=${ate}T23:59:59.000-03:00`
             + `&sort=date_desc&limit=${RESUMO_PEDIDOS_POR_PAGINA}&offset=${pagina * RESUMO_PEDIDOS_POR_PAGINA}`;
