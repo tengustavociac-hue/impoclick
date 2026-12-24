@@ -508,6 +508,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     initAuthArt();
     await checkAuthSession();
 
+    // supabase-js renova o access_token sozinho em segundo plano, mas sem isto
+    // o state.currentUser.access_token ficava com a cópia feita no login pra
+    // sempre — depois que esse token expirava (a sessão inteira, não só o
+    // Supabase), toda chamada do mlApiFetch (Amazon/Shopee/Mercado Livre)
+    // passava a voltar 401 até a pessoa recarregar a página.
+    if (window.db && typeof window.db.onAuthChange === 'function') {
+        window.db.onAuthChange((event, session) => {
+            if (event === 'TOKEN_REFRESHED' && session && state.currentUser) {
+                state.currentUser.access_token = session.access_token;
+            }
+        });
+    }
+
     // Se a sessão veio de um link de confirmação de e-mail (type=signup),
     // avisa a pessoa em vez de simplesmente abrir o app em silêncio.
     if (state.currentUser && /type=signup/.test(window.__authRedirectHash || '')) {
