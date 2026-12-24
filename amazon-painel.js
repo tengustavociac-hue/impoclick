@@ -705,10 +705,17 @@ function contaMargemItem(it) {
   const gastoAds30d = resumoAds.gasto * (30 / diasPeriodoAds());
   const adsUn = gastoAds30d > 0 && it.unidades > 0 ? gastoAds30d / it.unidades : 0;
   const lucroUn = lucroPreAdsUn - adsUn;
+  // Vendas totais do SKU na mesma janela de 30 dias das unidades (Finances
+  // API) — inclui venda orgânica, não só a atribuída ao clique do anúncio.
+  // TACOS (gasto de Ads ÷ venda total) é o que o usuário pediu pra enxergar
+  // se o anúncio compensa olhando a loja inteira, não só o ROAS do Ads.
+  const vendasTotaisPeriodo = it.precoMedioUn * it.unidades;
+  const tacos = vendasTotaisPeriodo > 0 ? gastoAds30d / vendasTotaisPeriodo : null;
   return {
     lucroUn, lucroPct: lucroUn / it.precoMedioUn, imposto,
     lucroPreAdsUn, lucroPreAdsPct: lucroPreAdsUn / it.precoMedioUn,
     adsUn, gastoAdsPeriodo: resumoAds.gasto, vendasAdsPeriodo: resumoAds.vendas, pedidosAdsPeriodo: resumoAds.pedidos,
+    vendasTotaisPeriodo, tacos,
   };
 }
 
@@ -944,6 +951,12 @@ function modalDetalheTaxa() {
       `"Unidades (30d)" ainda é uma amostra parcial dos pedidos do período — clique em "Continuar carregando pedidos" até completar, senão o gasto de Ads rateado por unidade fica inflado.`),
     temAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
       `Nesse SKU, Ads gerou ${dinheiro(c.vendasAdsPeriodo, it.moeda)} em vendas atribuídas e ${c.pedidosAdsPeriodo} pedido(s) (${rotuloPeriodoAds()}) por ${dinheiro(c.gastoAdsPeriodo, it.moeda)} de gasto — ACOS de ${acos(c.gastoAdsPeriodo, c.vendasAdsPeriodo)}.`),
+    // TACOS = gasto de Ads ÷ venda TOTAL do SKU (toda origem, não só o clique
+    // do anúncio) — pedido pelo usuário pra ver se o anúncio compensa olhando
+    // a loja inteira, já que parte de quem clica compra depois sem passar
+    // pelo Ads de novo (não entra nas "vendas atribuídas" acima).
+    temAds && c.vendasTotaisPeriodo > 0 && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
+      `Vendas totais do SKU nos últimos 30 dias (toda origem, não só Ads): ${dinheiro(c.vendasTotaisPeriodo, it.moeda)} — TACOS (gasto de Ads ÷ venda total) de ${num((c.tacos || 0) * 100)}%.`),
     h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
       'Taxa não inclui armazenagem mensal do FBA, cobrada à parte. Imposto e custo usam os valores desta tela "Margem por produto" — mude lá para atualizar aqui também.'));
 
