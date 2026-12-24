@@ -85,6 +85,10 @@ export const estado = {
     cortado: false,
     /** @type {string | null} página seguinte da Finances API, ou null se começando/completo */
     nextToken: null,
+    // Janela de dias realmente pedida à Finances API na última vez que a
+    // busca foi (re)iniciada — pedido do usuário pra não ratear gasto de Ads
+    // de N dias por unidades de uma janela diferente (ver buscarMargem).
+    diasJanelaUsada: 30,
     /** @type {string | null} */
     erro: null,
     /** @type {string | null} SKU com o detalhamento da taxa aberto no momento. */
@@ -484,11 +488,18 @@ function derivarItensMargem() {
 /** @param {boolean} [reiniciar] */
 async function buscarMargem(reiniciar) {
   if (!estado.custosCarregados) await buscarCustos();
-  if (reiniciar || !estado.margem.carregouUmaVez) {
+  const reiniciando = reiniciar || !estado.margem.carregouUmaVez;
+  if (reiniciando) {
     estado.margem.bruto = {};
     estado.margem.nextToken = null;
     estado.margem.pedidosAnalisados = 0;
     estado.margem.pedidosComErro = 0;
+    // Pedido do usuário: se já tem um relatório de Ads carregado cobrindo
+    // mais que 30 dias, busca pedidos/unidades na MESMA janela, em vez de
+    // sempre travar em 30 dias — ratear gasto de 90 dias por unidades de só
+    // 30 dias infla o custo por unidade quando as vendas recentes caem (ex.:
+    // produto fica sem estoque). Ver diasPeriodoAds() e contaMargemItem().
+    estado.margem.diasJanelaUsada = estado.ads.produtos.length ? diasPeriodoAds() : 30;
   }
   estado.margem.carregando = true;
   estado.margem.erro = null;
@@ -496,10 +507,15 @@ async function buscarMargem(reiniciar) {
 
   // A Finances API lista até 100 pedidos embarcados por página (bem mais
   // rápido que 1 chamada por pedido) — normalmente fecha o período de 30
-  // dias numa chamada só. nextToken retoma a página seguinte quando uma
-  // conta grande precisar de mais de uma (ver api/ml-status.js,
-  // handleAmazonMargem).
-  const qs = estado.margem.nextToken ? `&nextToken=${encodeURIComponent(estado.margem.nextToken)}` : '';
+  // dias numa chamada só, mas uma janela maior (ex.: alinhada a um relatório
+  // de Ads de 90 dias) pode precisar de mais páginas. nextToken retoma a
+  // página seguinte quando uma conta grande precisar de mais de uma (ver
+  // api/ml-status.js, handleAmazonMargem) — só a 1ª página manda createdAfter,
+  // as seguintes já vêm da própria Amazon com a janela certa.
+  const createdAfterQs = (reiniciando && estado.margem.diasJanelaUsada !== 30)
+    ? `&createdAfter=${encodeURIComponent(new Date(Date.now() - estado.margem.diasJanelaUsada * 86400000).toISOString())}`
+    : '';
+  const qs = estado.margem.nextToken ? `&nextToken=${encodeURIComponent(estado.margem.nextToken)}` : createdAfterQs;
   const r = await amazonApiFetch(`/api/ml-status?provider=amazon&action=margem${qs}`, 50000);
   estado.margem.carregando = false;
   estado.margem.carregouUmaVez = true;
@@ -722,6 +738,25 @@ function rotuloPeriodoAds() {
   return `${fmt(p.periodo_inicio)} a ${fmt(p.periodo_fim)} — ${dias} dias`;
 }
 
+// Rótulo da janela de pedidos/unidades que a Finances API realmente buscou
+// (estado.margem.diasJanelaUsada) — igual a rotuloPeriodoAds() mas pro lado
+// da margem, já que as duas janelas agora são escolhidas juntas (ver
+// buscarMargem) mas podem ficar fora de sincronia até o usuário recalcular.
+/** @returns {string} */
+function rotuloJanelaMargem() {
+  const dias = estado.margem.diasJanelaUsada;
+  return Math.abs(dias - 30) <= 1 ? 'últimos 30 dias' : `últimos ${dias} dias`;
+}
+
+// Verdadeiro quando um relatório de Ads de N dias está carregado mas a
+// margem ainda foi calculada com uma janela diferente (CSV de Ads trocado
+// depois da última vez que "Calcular margem" rodou) — nesse caso o rateio de
+// Ads por unidade mistura dois períodos e fica inflado ou subestimado.
+/** @returns {boolean} */
+function margemForaDeSincroniaComAds() {
+  return estado.ads.produtos.length > 0 && Math.abs(diasPeriodoAds() - estado.margem.diasJanelaUsada) > 1;
+}
+
 // Gasto/vendas/pedidos de Ads somados por SKU (uma SKU pode ter mais de uma
 // campanha) — usado pra ratear o gasto de anúncios por unidade vendida e pra
 // mostrar, no detalhamento, quanto da venda daquele produto veio de anúncio.
@@ -755,17 +790,22 @@ function contaMargemItem(it) {
   const imposto = it.precoMedioUn * (estado.impostoPct / 100);
   const lucroPreAdsUn = it.precoMedioUn - it.taxaMediaUn - imposto - custoUn;
   const resumoAds = adsResumoPorSku()[it.sku] || { gasto: 0, vendas: 0, pedidos: 0 };
-  // Normaliza o gasto de Ads pro mesmo período de 30 dias das vendas/unidades
-  // (Finances API) antes de ratear por unidade — ver diasPeriodoAds().
-  const gastoAds30d = resumoAds.gasto * (30 / diasPeriodoAds());
-  const adsUn = gastoAds30d > 0 && it.unidades > 0 ? gastoAds30d / it.unidades : 0;
+  // buscarMargem() já busca pedidos/unidades na MESMA janela de dias do
+  // relatório de Ads carregado (estado.margem.diasJanelaUsada) — então o
+  // gasto de Ads aqui pode ser dividido direto pelas unidades, sem escalar
+  // pra outro período. Quando os dois NÃO baterem (relatório de Ads novo
+  // carregado depois da última vez que a margem rodou), o aviso em
+  // blocoVisaoLiquida() pede pra recalcular antes de confiar nesse número.
+  const gastoAdsNaJanela = resumoAds.gasto;
+  const adsUn = gastoAdsNaJanela > 0 && it.unidades > 0 ? gastoAdsNaJanela / it.unidades : 0;
   const lucroUn = lucroPreAdsUn - adsUn;
-  // Vendas totais do SKU na mesma janela de 30 dias das unidades (Finances
-  // API) — inclui venda orgânica, não só a atribuída ao clique do anúncio.
-  // TACOS (gasto de Ads ÷ venda total) é o que o usuário pediu pra enxergar
-  // se o anúncio compensa olhando a loja inteira, não só o ROAS do Ads.
+  // Vendas totais do SKU na mesma janela de dias das unidades (Finances API,
+  // ver diasJanelaUsada) — inclui venda orgânica, não só a atribuída ao
+  // clique do anúncio. TACOS (gasto de Ads ÷ venda total) é o que o usuário
+  // pediu pra enxergar se o anúncio compensa olhando a loja inteira, não só
+  // o ROAS do Ads.
   const vendasTotaisPeriodo = it.precoMedioUn * it.unidades;
-  const tacos = vendasTotaisPeriodo > 0 ? gastoAds30d / vendasTotaisPeriodo : null;
+  const tacos = vendasTotaisPeriodo > 0 ? gastoAdsNaJanela / vendasTotaisPeriodo : null;
   return {
     lucroUn, lucroPct: lucroUn / it.precoMedioUn, imposto,
     lucroPreAdsUn, lucroPreAdsPct: lucroPreAdsUn / it.precoMedioUn,
@@ -819,13 +859,13 @@ function blocoVisaoLiquida() {
   // Com buscarMargem() disparado sozinho ao abrir a aba (ver abrir()), essa
   // tela de espera só aparece de fato no primeiro segundo ou dois de uso.
   if (!m.carregouUmaVez || (m.carregando && !m.itens.length)) {
-    return Card({ eyebrow: 'Amazon · visão geral', children: h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando vendas e líquido dos últimos 30 dias…') });
+    return Card({ eyebrow: 'Amazon · visão geral', children: h('p', { style: { color: 'var(--text-muted)' } }, `Calculando vendas e líquido dos ${rotuloJanelaMargem()}…`) });
   }
   if (!m.itens.length) {
     return Card({
       eyebrow: 'Amazon · visão geral',
       title: 'Quanto está sobrando líquido',
-      children: EmptyState({ icon: 'calculate', title: 'Nenhuma venda com SKU nos últimos 30 dias', children: 'Sem vendas recentes não há preço nem taxa real pra calcular.' }),
+      children: EmptyState({ icon: 'calculate', title: `Nenhuma venda com SKU nos ${rotuloJanelaMargem()}`, children: 'Sem vendas recentes não há preço nem taxa real pra calcular.' }),
     });
   }
   const r = resumoLiquidoMargem();
@@ -873,13 +913,22 @@ function blocoVisaoLiquida() {
         h('div', { className: 'amp-liquido-barra is-' + (positivo ? 'positivo' : 'negativo'), style: { width: largura + '%' } })));
   }));
 
+  const desalinhado = margemForaDeSincroniaComAds();
+
   return Card({
     eyebrow: 'Amazon · visão geral',
-    title: 'Quanto está sobrando líquido (30 dias)',
+    title: `Quanto está sobrando líquido (${rotuloJanelaMargem()})`,
     children: [
+      desalinhado && Alert({
+        tone: 'warning',
+        title: 'Períodos diferentes entre Ads e pedidos',
+        children: `O relatório de Ads carregado cobre ${diasPeriodoAds()} dias, mas o líquido abaixo ainda está rateando com pedidos de ${rotuloJanelaMargem()}. `
+          + 'Clique em "Recalcular margem" pra buscar os pedidos na mesma janela do relatório antes de confiar nesse número.',
+      }),
+      desalinhado && Button({ variant: 'outline', size: 'sm', children: 'Recalcular margem', on: { click: () => buscarMargem(true) } }),
       h('div', { className: 'amp-numeros' },
-        cartaoNumero('Vendas (30d)', String(r.vendasTotais)),
-        cartaoNumero('Pedidos (30d)', String(m.pedidosAnalisados)),
+        cartaoNumero('Vendas', String(r.vendasTotais)),
+        cartaoNumero('Pedidos', String(m.pedidosAnalisados)),
         cartaoNumero('Líquido total', (r.liquidoTotal >= 0 ? '+ ' : '− ') + dinheiro(Math.abs(r.liquidoTotal), r.moeda), r.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
         cartaoNumero('No prejuízo', `${r.noPrejuizo} de ${r.linhas.length}`, r.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
       lista,
@@ -987,7 +1036,7 @@ function modalDetalheTaxa() {
       h('h3', { attrs: { id: 'amp-detalhe-titulo' } }, 'Líquido detalhado · ' + (it.titulo || sku)),
       h('button', { type: 'button', className: 'modal-close-btn', attrs: { 'aria-label': 'Fechar' }, on: { click: fechar } }, '×')),
     h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1rem' } },
-      'Preço e taxas são médias reais por unidade vendida nos últimos 30 dias (Finances API).'),
+      `Preço e taxas são médias reais por unidade vendida nos ${rotuloJanelaMargem()} (Finances API).`),
     linhasTaxa.length > 0 && h('div', { style: { marginBottom: '1rem' } },
       ...linhasTaxa,
       linhaDetalhe('Total de taxas Amazon', dinheiro(it.taxaMediaUn, it.moeda), { forte: true, total: true })),
@@ -1003,7 +1052,7 @@ function modalDetalheTaxa() {
       temAds && linhaDetalhe(amostraIncompleta ? 'Líquido final (com Ads) — provisório' : 'Líquido final (com Ads)', dinheiro(c.lucroUn, it.moeda),
         { forte: true, total: true, sufixo: margemPct(c.lucroPct), cor: lucroPositivo ? 'var(--success)' : 'var(--danger)' })),
     amostraIncompleta && h('p', { style: { color: 'var(--warning)', fontSize: '0.8rem', marginTop: '1rem' } },
-      `"Unidades (30d)" ainda é uma amostra parcial dos pedidos do período — clique em "Continuar carregando pedidos" até completar, senão o gasto de Ads rateado por unidade fica inflado.`),
+      `"Unidades" ainda é uma amostra parcial dos pedidos do período — clique em "Continuar carregando pedidos" até completar, senão o gasto de Ads rateado por unidade fica inflado.`),
     temAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
       `Nesse SKU, Ads gerou ${dinheiro(c.vendasAdsPeriodo, it.moeda)} em vendas atribuídas e ${c.pedidosAdsPeriodo} pedido(s) (${rotuloPeriodoAds()}) por ${dinheiro(c.gastoAdsPeriodo, it.moeda)} de gasto — ACOS de ${acos(c.gastoAdsPeriodo, c.vendasAdsPeriodo)}.`),
     // TACOS = gasto de Ads ÷ venda TOTAL do SKU (toda origem, não só o clique
@@ -1011,7 +1060,7 @@ function modalDetalheTaxa() {
     // a loja inteira, já que parte de quem clica compra depois sem passar
     // pelo Ads de novo (não entra nas "vendas atribuídas" acima).
     temAds && c.vendasTotaisPeriodo > 0 && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
-      `Vendas totais do SKU nos últimos 30 dias (toda origem, não só Ads): ${dinheiro(c.vendasTotaisPeriodo, it.moeda)} — TACOS (gasto de Ads ÷ venda total) de ${num((c.tacos || 0) * 100)}%.`),
+      `Vendas totais do SKU nos ${rotuloJanelaMargem()} (toda origem, não só Ads): ${dinheiro(c.vendasTotaisPeriodo, it.moeda)} — TACOS (gasto de Ads ÷ venda total) de ${num((c.tacos || 0) * 100)}%.`),
     h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
       'Taxa não inclui armazenagem mensal do FBA, cobrada à parte. Imposto e custo usam os valores desta tela "Margem por produto" — mude lá para atualizar aqui também.'));
 
@@ -1040,10 +1089,11 @@ function blocoMargem() {
     },
   });
 
+  const janelaPreview = estado.ads.produtos.length ? rotuloPeriodoAds() : 'últimos 30 dias';
   const corpo = !m.carregouUmaVez
     ? h('div', {},
         h('p', { style: { color: 'var(--text-muted)' } },
-          'Soma o preço e as taxas reais de cada venda dos últimos 30 dias (Finances API) e agrupa por SKU — cobre só quem já vendeu nesse período, não o catálogo inteiro. Costuma fechar numa chamada só; em contas com muito volume pode pedir um "Continuar carregando" a mais.'),
+          `Soma o preço e as taxas reais de cada venda dos ${janelaPreview} (Finances API) e agrupa por SKU — cobre só quem já vendeu nesse período, não o catálogo inteiro. Costuma fechar numa chamada só; em contas com muito volume pode pedir um "Continuar carregando" a mais.`),
         Button({ variant: 'primary', children: 'Calcular margem', disabled: m.carregando, on: { click: () => buscarMargem() } }))
     : m.carregando
       ? h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando…')
@@ -1051,10 +1101,10 @@ function blocoMargem() {
         ? h('div', {}, Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
             Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } }))
         : !m.itens.length
-          ? EmptyState({ icon: 'calculate', title: 'Nenhuma venda com SKU nos últimos 30 dias', children: 'Sem vendas recentes não há preço nem taxa real pra calcular.' })
+          ? EmptyState({ icon: 'calculate', title: `Nenhuma venda com SKU nos ${rotuloJanelaMargem()}`, children: 'Sem vendas recentes não há preço nem taxa real pra calcular.' })
           : h('div', {},
               h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } },
-                `${m.pedidosAnalisados} pedido(s) analisado(s)` + (m.pedidosComErro ? `, ${m.pedidosComErro} página(s) com erro` : '')
+                `${m.pedidosAnalisados} pedido(s) analisado(s) nos ${rotuloJanelaMargem()}` + (m.pedidosComErro ? `, ${m.pedidosComErro} página(s) com erro` : '')
                 + (m.cortado ? ' — ainda falta processar pedidos do período; clique em "Continuar carregando" pra completar.' : '.')),
               imposto,
               DataTable({
@@ -1062,7 +1112,7 @@ function blocoMargem() {
                   { key: 'sku', label: 'SKU', primary: true },
                   { key: 'preco', label: 'Preço médio', align: 'right', render: (/** @type {ItemMargem} */ it) => dinheiro(it.precoMedioUn, it.moeda) },
                   { key: 'taxa', label: 'Taxa Amazon (média)', align: 'right', render: celulaTaxaMargem },
-                  { key: 'unidades', label: 'Unidades (30d)', align: 'right', render: (/** @type {ItemMargem} */ it) => String(it.unidades) },
+                  { key: 'unidades', label: 'Unidades', align: 'right', render: (/** @type {ItemMargem} */ it) => String(it.unidades) },
                   { key: 'custo', label: 'Custo do produto / margem', render: celulaCustoMargem },
                 ],
                 rows: m.itens,
