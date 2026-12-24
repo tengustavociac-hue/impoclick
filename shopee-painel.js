@@ -415,6 +415,14 @@ function blocoVisaoLiquida() {
       Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
       Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })) });
   }
+  // Cache do cron ainda sem um resumo completo pra esse período — sem isto,
+  // caía no "Nenhuma venda" abaixo (m.itens vazio de antes), que parecia
+  // dizer que não teve venda nenhuma em vez de "ainda calculando".
+  if (m.calculandoEmSegundoPlano) {
+    return Card({ eyebrow: 'Shopee · visão geral', action: acaoVisaoGeralShopee(), children: h('div', {},
+      h('p', { className: 'shp-sub' }, 'Calculando os 90 dias completos em segundo plano… Isso roda sozinho a cada 15 minutos. Volte em alguns minutos e clique em Atualizar.'),
+      Button({ variant: 'outline', size: 'sm', children: 'Atualizar', on: { click: () => buscarMargem() } })) });
+  }
   if (!m.carregouUmaVez || (m.carregando && !m.itens.length)) {
     return Card({ eyebrow: 'Shopee · visão geral', action: acaoVisaoGeralShopee(), children: h('p', { className: 'shp-sub' }, `Somando tarifas e gasto com anúncios dos últimos ${m.dias} dias…`) });
   }

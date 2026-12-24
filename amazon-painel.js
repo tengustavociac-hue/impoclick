@@ -951,6 +951,15 @@ function blocoVisaoLiquida() {
       Alert({ tone: 'danger', title: 'Erro ao calcular', children: m.erro }),
       Button({ variant: 'outline', size: 'sm', children: 'Tentar de novo', on: { click: () => buscarMargem() } })) });
   }
+  // Cache do cron ainda sem um resumo completo pra esse SKU/período — sem
+  // isto, caía no "Nenhuma venda com SKU" abaixo (m.itens vazio de antes),
+  // que parecia dizer que não teve venda nenhuma em vez de "ainda calculando".
+  if (m.calculandoEmSegundoPlano) {
+    return Card({ eyebrow: 'Amazon · visão geral', action: acaoVisaoGeralAmazon(), children: h('div', {},
+      h('p', { style: { color: 'var(--text-muted)' } },
+        'Calculando os 90 dias completos em segundo plano… Isso roda sozinho a cada 15 minutos. Volte em alguns minutos e clique em Atualizar.'),
+      Button({ variant: 'outline', size: 'sm', children: 'Atualizar', on: { click: () => buscarMargem() } })) });
+  }
   // Com buscarMargem() disparado sozinho ao abrir a aba (ver abrir()), essa
   // tela de espera só aparece de fato no primeiro segundo ou dois de uso.
   if (!m.carregouUmaVez || (m.carregando && !m.itens.length)) {
