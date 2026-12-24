@@ -151,12 +151,18 @@ async function shopeeFetch(userId, path, opts = {}) {
     // dava "Wrong sign" porque a Shopee calcula com o caminho limpo.
     const [caminhoLimpo, queryDaChamada] = path.split('?');
 
+    // Sem timeout aqui, um fetch que trave (Shopee lenta/sobrecarregada) só
+    // acaba quando a Vercel mata a function inteira (maxDuration), sem
+    // resposta nenhuma — é exatamente o "ficou pela metade" que não some
+    // nem com "Tentar de novo", porque cada nova tentativa trava de novo
+    // pelo mesmo tempo. Com o abort, a chamada falha rápido (tratada como
+    // erro de rede pelos callers) em vez de travar a function inteira.
     const montar = (t) => {
         const timestamp = timestampAtual();
         const sign = assinaturaDeLoja(caminhoLimpo, timestamp, t, shopId);
         const qsAuth = `partner_id=${PARTNER_ID}&timestamp=${timestamp}&sign=${sign}&access_token=${t}&shop_id=${shopId}`;
         const qs = queryDaChamada ? `${queryDaChamada}&${qsAuth}` : qsAuth;
-        return fetch(`${SHOPEE_BASE}${caminhoLimpo}?${qs}`, opts);
+        return fetch(`${SHOPEE_BASE}${caminhoLimpo}?${qs}`, { ...opts, signal: opts.signal || AbortSignal.timeout(15000) });
     };
 
     let resp = await montar(token);

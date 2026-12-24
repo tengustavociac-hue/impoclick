@@ -548,7 +548,18 @@ async function listarPedidosShopee(userId, deSeg, ateSeg) {
         });
         if (cursor) qs.set('cursor', cursor);
 
-        const resp = await shopeeFetch(userId, `/api/v2/order/get_order_list?${qs.toString()}`);
+        // Falha de REDE (timeout do fetch, Shopee fora do ar) é tratada igual
+        // a uma resposta não-ok: para a paginação e devolve o que já achou,
+        // em vez de derrubar a chamada inteira — sem isso, uma Shopee lenta
+        // nesta fase fazia o cálculo de margem inteiro falhar com "erro ao
+        // calcular" toda vez, mesmo quando as fases seguintes funcionariam.
+        let resp;
+        try {
+            resp = await shopeeFetch(userId, `/api/v2/order/get_order_list?${qs.toString()}`);
+        } catch (e) {
+            console.error(`[shopee-diag] get_order_list falhou (rede/timeout): ${e.message}`);
+            break;
+        }
         if (!resp.ok) {
             console.error(`[shopee-diag] get_order_list HTTP ${resp.status}: ${await resp.text()}`);
             break;
@@ -582,7 +593,15 @@ async function detalharPedidosShopee(userId, orderSnList) {
             order_sn_list: lote.join(','),
             response_optional_fields: SHOPEE_CAMPOS_PEDIDO,
         });
-        const resp = await shopeeFetch(userId, `/api/v2/order/get_order_detail?${qs.toString()}`);
+        // Mesmo motivo do get_order_list: timeout de rede vira "pula este
+        // lote", não "derruba a chamada inteira".
+        let resp;
+        try {
+            resp = await shopeeFetch(userId, `/api/v2/order/get_order_detail?${qs.toString()}`);
+        } catch (e) {
+            console.error(`[shopee-diag] get_order_detail falhou (rede/timeout): ${e.message}`);
+            continue;
+        }
         if (!resp.ok) continue;
         const data = await resp.json();
         if (data.error) continue;
