@@ -417,11 +417,30 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
         }
         progresso = {
             porSku: {}, nextToken: null, eventosProcessados: 0, paginasComErro: 0, falhasConsecutivas: 0,
+            ultimoPostedDate: null,
             de: new Date(Date.now() - MARGEM_CRON_DIAS * 86400000).toISOString(),
             ate: new Date(Date.now() - 2 * 60000).toISOString(),
         };
+        progresso.proximoDe = progresso.de;
     }
     if (typeof progresso.falhasConsecutivas !== 'number') progresso.falhasConsecutivas = 0;
+    if (!progresso.proximoDe) progresso.proximoDe = progresso.de;
+
+    // Retoma no PRÓXIMO ciclo do cron (até 15 min depois) pelo instante do
+    // último evento confirmado, NUNCA pelo NextToken da Amazon — confirmado em
+    // produção que esse token tem TTL curto (erro "Time to live (TTL) exceeded
+    // of next token" ao reaproveitar um salvo num ciclo anterior), então
+    // guardá-lo pra usar 15 min depois sempre falha. O próximo ciclo recomeça
+    // do zero dali com PostedAfter/PostedBefore, sem token nenhum. Dentro do
+    // MESMO ciclo (páginas seguidas, ~1s de intervalo) o NextToken continua
+    // sendo usado normalmente — não dá tempo de expirar.
+    const salvarPraProximoCiclo = async (erro) => {
+        if (progresso.ultimoPostedDate) {
+            progresso.proximoDe = new Date(new Date(progresso.ultimoPostedDate).getTime() + 1000).toISOString();
+        }
+        progresso.nextToken = null;
+        await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: erro || null });
+    };
 
     let terminou = false;
     let desistiu = false;
@@ -430,7 +449,7 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
 
         const params = new URLSearchParams({ MaxResultsPerPage: String(AMAZON_MARGEM_RESULTADOS_POR_PAGINA) });
         if (progresso.nextToken) params.set('NextToken', progresso.nextToken);
-        else { params.set('PostedAfter', progresso.de); params.set('PostedBefore', progresso.ate); }
+        else { params.set('PostedAfter', progresso.proximoDe); params.set('PostedBefore', progresso.ate); }
 
         let resp = await amazonFetch(userId, `/finances/v0/financialEvents?${params.toString()}`);
         if (resp.status === 429) {
@@ -444,23 +463,13 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
             // Erro bem no início (nada ainda acumulado) é desconexão de
             // verdade — registra o erro e tenta de novo no próximo tick, sem
             // fechar um resumo vazio.
-            //
-            // No meio da varredura (sem ser logo de cara), um 429/5xx passageiro
-            // da Finances API era tratado como fatal: desistia do RESTO do
-            // período inteiro (meses de dados, não só esta página) e fechava um
-            // "resumo completo" pela metade — por isso janelas recentes (30d)
-            // vinham vazias enquanto 90d parecia ok (cobria só a parte mais
-            // antiga já varrida). Agora só desiste de verdade depois de repetir
-            // a MESMA página algumas vezes seguidas — até lá, salva o progresso
-            // (nextToken intacto) e tenta de novo no próximo ciclo, 15 min
-            // depois, como já acontecia pra primeira página.
             if (progresso.eventosProcessados === 0 && !progresso.nextToken) {
                 await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: corpoErro });
                 return 'erro na primeira página, tenta de novo no próximo ciclo';
             }
             if (progresso.falhasConsecutivas < 5) {
-                await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: corpoErro });
-                return `erro no meio da varredura (${progresso.falhasConsecutivas}ª vez nesta página), tenta de novo no próximo ciclo`;
+                await salvarPraProximoCiclo(corpoErro);
+                return `erro no meio da varredura (${progresso.falhasConsecutivas}ª vez), tenta de novo a partir do último evento confirmado`;
             }
             // Mesma página falhando 5 ciclos seguidos: desiste do resto do
             // período pra não travar pra sempre, e fecha com o que já tem.
@@ -476,6 +485,9 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
         progresso.eventosProcessados += shipments.length;
         shipments.forEach((shipment) => {
             const dia = shipment.PostedDate ? diaBrasilia(shipment.PostedDate) : null;
+            if (shipment.PostedDate && (!progresso.ultimoPostedDate || shipment.PostedDate > progresso.ultimoPostedDate)) {
+                progresso.ultimoPostedDate = shipment.PostedDate;
+            }
             (shipment.ShipmentItemList || []).forEach((item) => {
                 const sku = item.SellerSKU;
                 if (!sku) return;
@@ -523,8 +535,8 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
     } while (progresso.nextToken);
 
     if (!terminou) {
-        await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: null });
-        return `parcial: ${progresso.eventosProcessados} evento(s), continua no próximo ciclo`;
+        await salvarPraProximoCiclo(null);
+        return `parcial: ${progresso.eventosProcessados} evento(s), continua no próximo ciclo a partir do último evento confirmado`;
     }
 
     let asinPorSku = {};
