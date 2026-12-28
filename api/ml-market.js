@@ -1206,10 +1206,16 @@ const RESUMO_ENVIOS_POR_ITEM = 3;
 // porque o trabalho é espalhado em vários ticks de 15 em 15 minutos em vez de
 // caber num único request de 60s.
 const RESUMO_CRON_PEDIDOS_PAGINAS = 200; // até 10.000 pedidos no período
-const RESUMO_CRON_PEDIDOS_ORCAMENTO_MS = 40000;
+// Cada checagem de orçamento só acontece ENTRE páginas/lotes — uma única
+// página lenta (ex.: 429 do ML com retentativa) pode passar do teto antes da
+// próxima checagem. Com o volume de pedidos crescendo, isso passou a estourar
+// os 60s da function de verdade (erro "Task timed out after 60 seconds" nos
+// logs, >1x/dia a partir de 27/12) — por isso a margem de segurança generosa
+// abaixo dos 60s, não só abaixo um do outro.
+const RESUMO_CRON_PEDIDOS_ORCAMENTO_MS = 30000;
 const RESUMO_CRON_ITENS_POR_LOTE = 15;
-const RESUMO_CRON_ORCAMENTO_MS = 50000; // por usuário, por tick
-const RESUMO_CRON_ORCAMENTO_GERAL_MS = 55000; // pra rodada inteira, dentro dos 60s da function
+const RESUMO_CRON_ORCAMENTO_MS = 42000; // por usuário, por tick
+const RESUMO_CRON_ORCAMENTO_GERAL_MS = 45000; // pra rodada inteira, dentro dos 60s da function
 // Não recomeça um ciclo novo enquanto o último resumo bom não estiver velho
 // o bastante — senão cada tick de 15 min reiniciaria o trabalho do zero.
 const RESUMO_CRON_REFRESH_MS = 20 * 60 * 1000;
