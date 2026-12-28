@@ -411,6 +411,12 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
     const linha = await lerMargemCache(userId, 'amazon');
 
     let progresso = linha && linha.fase ? linha.progresso : null;
+    // progresso de ciclo começado ANTES desta correção (sem proximoDe) ainda
+    // carrega o NextToken antigo, já vencido — reaproveitar só o cursor e
+    // manter os totais já somados em porSku contaria tudo em dobro ao
+    // recomeçar da data original. Mais seguro descartar e reiniciar o ciclo
+    // do zero (custo único, só pra quem está preso nesse formato antigo).
+    if (progresso && !progresso.proximoDe) progresso = null;
     if (!progresso) {
         if (linha && linha.resumo_em && Date.now() - new Date(linha.resumo_em).getTime() < MARGEM_CRON_REFRESH_MS) {
             return 'resumo ainda fresco, nada a fazer';
@@ -424,7 +430,6 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
         progresso.proximoDe = progresso.de;
     }
     if (typeof progresso.falhasConsecutivas !== 'number') progresso.falhasConsecutivas = 0;
-    if (!progresso.proximoDe) progresso.proximoDe = progresso.de;
 
     // Retoma no PRÓXIMO ciclo do cron (até 15 min depois) pelo instante do
     // último evento confirmado, NUNCA pelo NextToken da Amazon — confirmado em
