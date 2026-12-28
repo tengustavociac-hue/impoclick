@@ -416,11 +416,12 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
             return 'resumo ainda fresco, nada a fazer';
         }
         progresso = {
-            porSku: {}, nextToken: null, eventosProcessados: 0, paginasComErro: 0,
+            porSku: {}, nextToken: null, eventosProcessados: 0, paginasComErro: 0, falhasConsecutivas: 0,
             de: new Date(Date.now() - MARGEM_CRON_DIAS * 86400000).toISOString(),
             ate: new Date(Date.now() - 2 * 60000).toISOString(),
         };
     }
+    if (typeof progresso.falhasConsecutivas !== 'number') progresso.falhasConsecutivas = 0;
 
     let terminou = false;
     let desistiu = false;
@@ -438,19 +439,36 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
         }
         if (!resp.ok) {
             progresso.paginasComErro += 1;
+            progresso.falhasConsecutivas += 1;
+            const corpoErro = await resp.text();
             // Erro bem no início (nada ainda acumulado) é desconexão de
             // verdade — registra o erro e tenta de novo no próximo tick, sem
             // fechar um resumo vazio.
+            //
+            // No meio da varredura (sem ser logo de cara), um 429/5xx passageiro
+            // da Finances API era tratado como fatal: desistia do RESTO do
+            // período inteiro (meses de dados, não só esta página) e fechava um
+            // "resumo completo" pela metade — por isso janelas recentes (30d)
+            // vinham vazias enquanto 90d parecia ok (cobria só a parte mais
+            // antiga já varrida). Agora só desiste de verdade depois de repetir
+            // a MESMA página algumas vezes seguidas — até lá, salva o progresso
+            // (nextToken intacto) e tenta de novo no próximo ciclo, 15 min
+            // depois, como já acontecia pra primeira página.
             if (progresso.eventosProcessados === 0 && !progresso.nextToken) {
-                await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: await resp.text() });
+                await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: corpoErro });
                 return 'erro na primeira página, tenta de novo no próximo ciclo';
             }
-            // No meio da varredura: desiste do resto do período, mas fecha
-            // com o que já tem em vez de travar pra sempre nesta página.
+            if (progresso.falhasConsecutivas < 5) {
+                await salvarMargemCache(userId, 'amazon', { fase: 'eventos', progresso, erro: corpoErro });
+                return `erro no meio da varredura (${progresso.falhasConsecutivas}ª vez nesta página), tenta de novo no próximo ciclo`;
+            }
+            // Mesma página falhando 5 ciclos seguidos: desiste do resto do
+            // período pra não travar pra sempre, e fecha com o que já tem.
             desistiu = true;
             terminou = true;
             break;
         }
+        progresso.falhasConsecutivas = 0;
 
         const data = await resp.json();
         const payload = data.payload || {};
