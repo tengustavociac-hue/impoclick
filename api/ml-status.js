@@ -2498,12 +2498,18 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
                 if (bucket) { bucket.unidades += l.qtd; bucket.receita += l.receita; }
                 if (taxasPedido != null && receitaPedido > 0) {
                     const fatia = l.receita / receitaPedido;
-                    linha2.taxas += taxasPedido * fatia;
+                    const taxaFatia = taxasPedido * fatia;
+                    linha2.taxas += taxaFatia;
                     for (const [tipo, valor] of Object.entries(taxasPorTipoPedido || {})) {
                         linha2.porTipo[tipo] = (linha2.porTipo[tipo] || 0) + valor * fatia;
                     }
                     linha2.unidadesComTaxa += l.qtd;
-                    if (bucket) bucket.unidadesComTaxa += l.qtd;
+                    // bucket.taxas também precisa da tarifa principal, não só do
+                    // ams_commission_fee somado mais abaixo — sem isto, qualquer
+                    // período menor que o ciclo inteiro (recortado por porDia em
+                    // fatiarMargemCacheShopee) saía quase sem tarifa nenhuma,
+                    // inflando o líquido de 7/30/60 dias bem acima do real.
+                    if (bucket) { bucket.unidadesComTaxa += l.qtd; bucket.taxas += taxaFatia; }
                 }
             }
         }
