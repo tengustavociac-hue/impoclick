@@ -411,19 +411,20 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
     const linha = await lerMargemCache(userId, 'amazon');
 
     let progresso = linha && linha.fase ? linha.progresso : null;
-    // progresso de ciclo começado ANTES desta correção (sem proximoDe) ainda
-    // carrega o NextToken antigo, já vencido — reaproveitar só o cursor e
+    // progresso de ciclo começado ANTES desta correção (sem proximoDe ou sem
+    // eventosPorDia) ainda carrega o NextToken antigo, já vencido, ou não tem
+    // como recortar "Pedidos" pelo período — reaproveitar só o cursor e
     // manter os totais já somados em porSku contaria tudo em dobro ao
     // recomeçar da data original. Mais seguro descartar e reiniciar o ciclo
     // do zero (custo único, só pra quem está preso nesse formato antigo).
-    if (progresso && !progresso.proximoDe) progresso = null;
+    if (progresso && (!progresso.proximoDe || !progresso.eventosPorDia)) progresso = null;
     if (!progresso) {
         if (linha && linha.resumo_em && Date.now() - new Date(linha.resumo_em).getTime() < MARGEM_CRON_REFRESH_MS) {
             return 'resumo ainda fresco, nada a fazer';
         }
         progresso = {
             porSku: {}, nextToken: null, eventosProcessados: 0, paginasComErro: 0, falhasConsecutivas: 0,
-            ultimoPostedDate: null,
+            ultimoPostedDate: null, eventosPorDia: {},
             de: new Date(Date.now() - MARGEM_CRON_DIAS * 86400000).toISOString(),
             ate: new Date(Date.now() - 2 * 60000).toISOString(),
         };
@@ -493,6 +494,11 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
             if (shipment.PostedDate && (!progresso.ultimoPostedDate || shipment.PostedDate > progresso.ultimoPostedDate)) {
                 progresso.ultimoPostedDate = shipment.PostedDate;
             }
+            // eventosPorDia é o total da conta inteira nesse dia (todos os
+            // SKUs), pra "Pedidos" no resumo bater com o período escolhido —
+            // eventosProcessados sozinho é só o total do ciclo de 90 dias
+            // inteiro, nunca recortado por período.
+            if (dia) progresso.eventosPorDia[dia] = (progresso.eventosPorDia[dia] || 0) + 1;
             (shipment.ShipmentItemList || []).forEach((item) => {
                 const sku = item.SellerSKU;
                 if (!sku) return;
@@ -523,10 +529,11 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
                     linha2.porTipo[tipo] = (linha2.porTipo[tipo] || 0) + valor;
                 });
                 if (dia) {
-                    const bucket = linha2.porDia[dia] || (linha2.porDia[dia] = { unidades: 0, receita: 0, taxas: 0, porTipo: {} });
+                    const bucket = linha2.porDia[dia] || (linha2.porDia[dia] = { unidades: 0, receita: 0, taxas: 0, porTipo: {}, pedidos: 0 });
                     bucket.unidades += qtd;
                     bucket.receita += receitaItem;
                     bucket.taxas += taxasItem;
+                    bucket.pedidos += 1;
                     Object.entries(porTipoItem).forEach(([tipo, valor]) => {
                         bucket.porTipo[tipo] = (bucket.porTipo[tipo] || 0) + valor;
                     });
@@ -589,25 +596,35 @@ function fatiarMargemCacheAmazon(resumoCompleto, diasSolicitados) {
         let unidades = 0;
         let receita = 0;
         let taxas = 0;
+        let pedidos = 0;
         const porTipo = {};
         for (const [dia, b] of Object.entries(it.porDia || {})) {
             if (!dentroDoPeriodo(dia)) continue;
             unidades += b.unidades;
             receita += b.receita;
             taxas += b.taxas;
+            pedidos += b.pedidos || 0;
             Object.entries(b.porTipo || {}).forEach(([tipo, valor]) => {
                 porTipo[tipo] = (porTipo[tipo] || 0) + valor;
             });
         }
         if (unidades <= 0) continue; // sem venda neste período menor — não aparece
-        itens.push({ ...it, unidades, receita, taxas, porTipo });
+        itens.push({ ...it, unidades, receita, taxas, porTipo, pedidos });
     }
     itens.sort((a, b) => b.unidades - a.unidades);
+
+    // pedidosAnalisados do resumo completo é o total do ciclo de 90 dias
+    // inteiro — sem isto, trocar de período nunca mudava esse número (ver
+    // eventosPorDia, somado por dia junto com os SKUs acima).
+    let pedidosAnalisados = 0;
+    for (const [dia, n] of Object.entries(resumoCompleto.eventosPorDia || {})) {
+        if (dentroDoPeriodo(dia)) pedidosAnalisados += n;
+    }
 
     return {
         ...resumoCompleto,
         periodo: { de, ate, dias: diasSolicitados },
-        itens,
+        itens, pedidosAnalisados,
     };
 }
 
@@ -2394,6 +2411,11 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
     const linha = await lerMargemCache(userId, 'shopee');
 
     let progresso = linha && linha.fase ? linha.progresso : null;
+    // progresso de ciclo começado antes desta correção (sem pedidosPorDia)
+    // não tem como recortar "Pedidos" pelo período escolhido — descarta e
+    // reinicia o ciclo do zero (custo único), mesma ideia da migração já
+    // feita pro NextToken da Amazon.
+    if (progresso && !progresso.pedidosPorDia) progresso = null;
     if (!progresso) {
         if (linha && linha.resumo_em && Date.now() - new Date(linha.resumo_em).getTime() < MARGEM_CRON_REFRESH_MS) {
             return 'resumo ainda fresco, nada a fazer';
@@ -2402,6 +2424,7 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
         progresso = {
             porItem: {}, de: ate - MARGEM_CRON_DIAS * 86400, ate, proximoAte: ate,
             pedidosProcessados: 0, pedidosComErro: 0, adsBuscado: false, ads: null,
+            pedidosPorDia: {},
         };
     }
 
@@ -2425,7 +2448,7 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
     };
     const bucketDoDia = (linha2, dia) => {
         if (!dia) return null;
-        return linha2.porDia[dia] || (linha2.porDia[dia] = { unidades: 0, receita: 0, taxas: 0, unidadesComTaxa: 0 });
+        return linha2.porDia[dia] || (linha2.porDia[dia] = { unidades: 0, receita: 0, taxas: 0, unidadesComTaxa: 0, pedidos: 0 });
     };
 
     let terminou = false;
@@ -2484,6 +2507,7 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
                             }
                         }
                         progresso.pedidosProcessados += 1;
+                        progresso.pedidosPorDia[dia] = (progresso.pedidosPorDia[dia] || 0) + 1;
                     } else { progresso.pedidosComErro += 1; }
                 } else { progresso.pedidosComErro += 1; }
             } catch (e) { progresso.pedidosComErro += 1; }
@@ -2495,7 +2519,7 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
                 linha2.pedidos += 1;
                 linha2.moeda = linha2.moeda || moedaPedido;
                 const bucket = bucketDoDia(linha2, dia);
-                if (bucket) { bucket.unidades += l.qtd; bucket.receita += l.receita; }
+                if (bucket) { bucket.unidades += l.qtd; bucket.receita += l.receita; bucket.pedidos += 1; }
                 if (taxasPedido != null && receitaPedido > 0) {
                     const fatia = l.receita / receitaPedido;
                     const taxaFatia = taxasPedido * fatia;
@@ -2570,6 +2594,7 @@ async function cicloMargemCronShopee(userId, orcamentoMs) {
         } : null,
         pedidosAnalisados: progresso.pedidosProcessados,
         pedidosComErro: progresso.pedidosComErro,
+        pedidosPorDia: progresso.pedidosPorDia,
         cortado: false,
     };
     await salvarMargemCache(userId, 'shopee', { resumo: resumoFinal, resumo_em: new Date().toISOString(), fase: null, progresso: null, erro: null });
@@ -2597,11 +2622,13 @@ function fatiarMargemCacheShopee(resumoCompleto, diasSolicitados) {
         let receita = 0;
         let taxas = 0;
         let unidadesComTaxa = 0;
+        let pedidos = 0;
         for (const b of Object.entries(it.porDia || {}).filter(([dia]) => dentroDoPeriodo(dia)).map(([, v]) => v)) {
             unidades += b.unidades;
             receita += b.receita;
             taxas += b.taxas;
             unidadesComTaxa += b.unidadesComTaxa;
+            pedidos += b.pedidos || 0;
         }
         if (unidades <= 0) continue; // sem venda neste período menor — não aparece
         // porTipo não tem balde por dia: rateia pela mesma fração das taxas
@@ -2609,7 +2636,7 @@ function fatiarMargemCacheShopee(resumoCompleto, diasSolicitados) {
         const fracaoTaxas = it.taxas > 0 ? taxas / it.taxas : 0;
         const porTipo = {};
         Object.entries(it.porTipo || {}).forEach(([tipo, valor]) => { porTipo[tipo] = valor * fracaoTaxas; });
-        itens.push({ ...it, unidades, receita, taxas, unidadesComTaxa, porTipo });
+        itens.push({ ...it, unidades, receita, taxas, unidadesComTaxa, porTipo, pedidos });
     }
     itens.sort((a, b) => b.unidades - a.unidades);
 
@@ -2623,13 +2650,21 @@ function fatiarMargemCacheShopee(resumoCompleto, diasSolicitados) {
         ? { ...resumoCompleto.ads, gastoLoja: resumoCompleto.ads.gastoLoja != null ? resumoCompleto.ads.gastoLoja * fracaoDias : null }
         : null;
 
+    // pedidosAnalisados do resumo completo é o total do ciclo de 90 dias
+    // inteiro — sem isto, trocar de período nunca mudava esse número (ver
+    // pedidosPorDia, somado por dia junto com cada produto acima).
+    let pedidosAnalisados = 0;
+    for (const [dia, n] of Object.entries(resumoCompleto.pedidosPorDia || {})) {
+        if (dentroDoPeriodo(dia)) pedidosAnalisados += n;
+    }
+
     return {
         ...resumoCompleto,
         // de/ate continuam em epoch-segundos, mesmo formato que
         // handleShopeeMargem sempre devolveu (deIso/ateIso acima são só pra
         // bater com as chaves "AAAA-MM-DD" do porDia).
         periodo: { de: resumoCompleto.periodo.ate - diasSolicitados * 86400, ate: resumoCompleto.periodo.ate, dias: diasSolicitados },
-        itens, adsPorItem, ads,
+        itens, adsPorItem, ads, pedidosAnalisados,
     };
 }
 
