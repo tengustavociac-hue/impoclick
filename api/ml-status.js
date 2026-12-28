@@ -573,6 +573,7 @@ async function cicloMargemCronAmazon(userId, orcamentoMs) {
     const resumoFinal = {
         periodo: { de: progresso.de, ate: progresso.ate, dias: MARGEM_CRON_DIAS },
         itens, pedidosAnalisados: progresso.eventosProcessados, pedidosComErro: progresso.paginasComErro,
+        eventosPorDia: progresso.eventosPorDia,
         cortado: desistiu,
     };
     await salvarMargemCache(userId, 'amazon', { resumo: resumoFinal, resumo_em: new Date().toISOString(), fase: null, progresso: null, erro: null });
