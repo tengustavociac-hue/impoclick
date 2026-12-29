@@ -249,9 +249,14 @@ function blocoPromocoes() {
     return isNaN(d) ? Infinity : d;
   };
   const ordenado = [...estado.itens].sort((a, b) => {
-    const pesoDif = (AMP_PROMO_PESO_ORDEM[a.status] ?? 9) - (AMP_PROMO_PESO_ORDEM[b.status] ?? 9);
-    if (pesoDif !== 0) return pesoDif;
-    return fimOrdenavel(a) - fimOrdenavel(b);
+    const pesoA = AMP_PROMO_PESO_ORDEM[a.status] ?? 9;
+    const pesoB = AMP_PROMO_PESO_ORDEM[b.status] ?? 9;
+    if (pesoA !== pesoB) return pesoA - pesoB;
+    // Dentro das terminadas (peso 3), a mais recente fica logo depois das em
+    // vigor — quem terminou hoje/ontem primeiro, quem terminou há mais tempo
+    // lá embaixo. Nos outros grupos (em vigor, agendadas) continua crescente
+    // por data de fim, pra destacar quem termina mais cedo.
+    return pesoA === 3 ? fimOrdenavel(b) - fimOrdenavel(a) : fimOrdenavel(a) - fimOrdenavel(b);
   });
 
   return Card({

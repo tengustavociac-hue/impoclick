@@ -885,7 +885,7 @@ function contaMargemItem(it) {
 // Ads) só dos SKUs com custo cadastrado — junta tudo que o usuário pediu
 // pra ver numa pergunta só: "estou perdendo dinheiro?". Quem ainda não tem
 // custo cadastrado fica de fora da conta (sem custo não dá pra saber).
-/** @returns {{ vendasTotais: number, linhas: Array<{ sku: string, unidades: number, moeda: string | null, lucroTotal: number, lucroPct: number, amostraIncompleta: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, moeda: string | null }} */
+/** @returns {{ vendasTotais: number, linhas: Array<{ sku: string, unidades: number, moeda: string | null, lucroTotal: number, lucroUn: number, lucroPct: number, amostraIncompleta: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, moeda: string | null }} */
 export function resumoLiquidoMargem() {
   const vendasTotais = estado.margem.itens.reduce((s, it) => s + it.unidades, 0);
   const linhas = [];
@@ -897,7 +897,7 @@ export function resumoLiquidoMargem() {
     // Com amostra parcial o rateio de Ads ficaria inflado, então a margem
     // mostrada é a de antes de Ads — a mesma base do lucroUn acima.
     const lucroPct = amostraIncompleta ? c.lucroPreAdsPct : c.lucroPct;
-    linhas.push({ sku: it.sku, nome: it.titulo || it.sku, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroPct, amostraIncompleta, asin: it.asin });
+    linhas.push({ sku: it.sku, nome: it.titulo || it.sku, unidades: it.unidades, moeda: it.moeda, lucroTotal: lucroUn * it.unidades, lucroUn, lucroPct, amostraIncompleta, asin: it.asin });
   }
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
   const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
@@ -995,7 +995,10 @@ function blocoVisaoLiquida() {
   }
 
   const maxAbs = Math.max(...r.linhas.map((l) => Math.abs(l.lucroTotal)), 1);
-  const ordenado = [...r.linhas].sort((a, b) => a.lucroTotal - b.lucroTotal);
+  // Ordena por margem POR UNIDADE (não pelo total) — pedido do usuário: quem
+  // está no prejuízo por unidade fica primeiro, e a lista segue crescente até
+  // quem ganha mais por unidade lá embaixo, mesmo que venda pouco.
+  const ordenado = [...r.linhas].sort((a, b) => a.lucroUn - b.lucroUn);
   const temAmostraIncompleta = ordenado.some((l) => l.amostraIncompleta);
 
   const lista = h('div', { className: 'amp-liquido-lista' }, ordenado.map((l) => {

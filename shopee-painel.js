@@ -453,7 +453,10 @@ function blocoVisaoLiquida() {
   }
 
   const maxAbs = Math.max(...r.linhas.map((l) => Math.abs(l.lucroTotal)), 1);
-  const ordenado = [...r.linhas].sort((a, b) => a.lucroTotal - b.lucroTotal);
+  // Ordena por margem POR UNIDADE (não pelo total) — pedido do usuário: quem
+  // está no prejuízo por unidade fica primeiro, e a lista segue crescente até
+  // quem ganha mais por unidade lá embaixo, mesmo que venda pouco.
+  const ordenado = [...r.linhas].sort((a, b) => a.lucroUn - b.lucroUn);
   const temAmostraIncompleta = ordenado.some((l) => l.amostraIncompleta);
 
   const lista = h('div', { className: 'shp-liquido-lista' }, ordenado.map((l) => {
