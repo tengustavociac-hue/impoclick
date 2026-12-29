@@ -271,7 +271,7 @@ function contaDoItem(i) {
 // anúncio patrocinado — mesma ideia do resumoLiquidoMargem() do painel da
 // Amazon, mas sem a complicação de amostra parcial (o resumo do ML já vem
 // completo, não paginado aos poucos).
-/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroUn: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean }} */
+/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean }} */
 export function resumoLiquidoMl() {
   const r = /** @type {Resumo} */ (estado.resumo);
   const mapaAds = mapaAnunciosAds();
@@ -295,8 +295,7 @@ export function resumoLiquidoMl() {
         temAlgumAds = true;
       }
     }
-    const lucroUn = i.unidades > 0 ? lucroTotal / i.unidades : lucroTotal;
-    linhas.push({ id: i.id, titulo: i.titulo, link: i.link, unidades: i.unidades, lucroTotal, lucroUn, lucroPct, temAds });
+    linhas.push({ id: i.id, titulo: i.titulo, link: i.link, unidades: i.unidades, lucroTotal, lucroPct, temAds });
   }
 
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
@@ -383,10 +382,10 @@ function blocoVisaoLiquidaMl(r) {
   }
 
   const maxAbs = Math.max(...res.linhas.map((l) => Math.abs(l.lucroTotal)), 1);
-  // Ordena por margem POR UNIDADE (não pelo total) — pedido do usuário: quem
-  // está no prejuízo por unidade fica primeiro, e a lista segue crescente até
-  // quem ganha mais por unidade lá embaixo, mesmo que venda pouco.
-  const ordenado = [...res.linhas].sort((a, b) => a.lucroUn - b.lucroUn);
+  // Ordena pela PORCENTAGEM de margem (não pelo total nem pelo R$ por
+  // unidade) — pedido do usuário: quem está com a menor margem % fica
+  // primeiro, e a lista segue crescente até a maior margem % lá embaixo.
+  const ordenado = [...res.linhas].sort((a, b) => a.lucroPct - b.lucroPct);
 
   const lista = h('div', { className: 'amp-liquido-lista' }, ordenado.map((l) => {
     const positivo = l.lucroTotal >= 0;
