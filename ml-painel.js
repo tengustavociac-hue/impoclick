@@ -204,8 +204,11 @@ function trocarPeriodo(dias) {
   // Sem cache desse período: some o resumo do outro, senão a tela mostraria
   // "últimos 30 dias" enquanto busca 90.
   estado.resumo = null;
-  buscar();
+  return buscar();
 }
+
+// Exportado só pro seletor de período da Visão Geral (home-resumo.js).
+export { trocarPeriodo };
 
 // ── Ads (Patrocinados) ───────────────────────────────────────────────
 //

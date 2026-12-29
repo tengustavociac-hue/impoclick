@@ -533,8 +533,14 @@ function seletorFaixaMargem() {
 function trocarPeriodoMargem(dias) {
   if (dias === (estado.margem.diasEscolhidos ?? estado.margem.diasJanelaUsada)) return;
   estado.margem.diasEscolhidos = dias;
-  buscarMargem();
+  return buscarMargem();
 }
+
+// Exportado só pro seletor de período da Visão Geral (home-resumo.js) —
+// sem isto, a Página Inicial somava 30 dias de Shopee/ML contra a janela do
+// último relatório de Ads importado na Amazon (diasPeriodoAds, pode ser
+// 60/90), misturando períodos diferentes sob o mesmo rótulo.
+export { trocarPeriodoMargem as trocarPeriodo };
 
 // Lê o resumo pré-calculado em segundo plano por um cron (a cada 15 min, ver
 // handleMargemCron/cicloMargemCronAmazon em api/ml-status.js) em vez de

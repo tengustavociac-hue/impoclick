@@ -241,8 +241,11 @@ function seletorFaixaMargem() {
 function trocarPeriodoShopee(dias) {
   if (dias === estado.margem.dias) return;
   estado.margem.dias = dias;
-  buscarMargem();
+  return buscarMargem();
 }
+
+// Exportado só pro seletor de período da Visão Geral (home-resumo.js).
+export { trocarPeriodoShopee as trocarPeriodo };
 
 // Lê o resumo pré-calculado em segundo plano por um cron (a cada 15 min, ver
 // handleMargemCron/cicloMargemCronShopee em api/ml-status.js) em vez de

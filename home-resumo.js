@@ -13,10 +13,17 @@
  * então é ele quem chama window.__renderHomeResumo — evitar o listener
  * próprio evita buscar tudo duas vezes no mesmo clique.
  */
-import { Card, EmptyState, h } from './design-system/components/index.js';
+import { Badge, Card, EmptyState, Select, h } from './design-system/components/index.js';
 import * as amazonPainel from './amazon-painel.js';
 import * as shopeePainel from './shopee-painel.js';
 import * as mlPainel from './ml-painel.js';
+
+// Pedido do usuário: um seletor de período aqui também, em vez de ficar
+// sempre travado em 30 dias — ao trocar, alinha as três plataformas na
+// MESMA janela (ver trocarPeriodoHome), reaproveitando o trocarPeriodo
+// exportado por cada painel.
+const PERIODOS_VISAO_GERAL = [30, 60, 90];
+let diasVisaoGeral = 30;
 
 const num = (/** @type {number} */ v) => (Number(v) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 /** @param {number | null | undefined} v @param {string | null | undefined} [moeda] */
@@ -41,6 +48,15 @@ async function carregarTudo() {
       shopeePainel.abrir(),
       mlPainel.abrir().then(() => mlPainel.carregarCustos()),
     ]);
+    // Alinha as três na janela escolhida aqui — sem isto a Amazon podia ficar
+    // na janela do último relatório de Ads importado (diasPeriodoAds, pode
+    // ser 60/90 dias) enquanto Shopee e Mercado Livre ficavam sempre em 30,
+    // misturando períodos diferentes sob o mesmo rótulo "(30 dias)".
+    await Promise.all([
+      amazonPainel.trocarPeriodo(diasVisaoGeral),
+      shopeePainel.trocarPeriodo(diasVisaoGeral),
+      mlPainel.trocarPeriodo(diasVisaoGeral),
+    ]);
   } catch (e) {
     console.error('[Impoclick] falha ao montar o resumo consolidado:', e);
     erro = e instanceof Error ? e.message : String(e);
@@ -49,6 +65,42 @@ async function carregarTudo() {
     carregouUmaVez = true;
     desenhar();
   }
+}
+
+/** @param {number} dias */
+async function trocarPeriodoHome(dias) {
+  if (dias === diasVisaoGeral) return;
+  diasVisaoGeral = dias;
+  carregando = true;
+  erro = null;
+  desenhar();
+  try {
+    await Promise.all([
+      amazonPainel.trocarPeriodo(dias),
+      shopeePainel.trocarPeriodo(dias),
+      mlPainel.trocarPeriodo(dias),
+    ]);
+  } catch (e) {
+    console.error('[Impoclick] falha ao trocar o período da visão geral:', e);
+    erro = e instanceof Error ? e.message : String(e);
+  } finally {
+    carregando = false;
+    desenhar();
+  }
+}
+
+function seletorPeriodoHome() {
+  return Select({
+    options: PERIODOS_VISAO_GERAL.map((d) => ({ value: String(d), label: d + ' dias' })),
+    value: String(diasVisaoGeral),
+    on: { change: (e) => trocarPeriodoHome(Number(/** @type {HTMLSelectElement} */ (e.target).value)) },
+  });
+}
+
+function acaoVisaoGeralHome() {
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: '0.5rem' } },
+    carregando ? Badge({ tone: 'accent', icon: 'refresh', children: 'Atualizando…' }) : null,
+    seletorPeriodoHome());
 }
 
 /** @returns {ResumoPlataforma | null} */
@@ -137,7 +189,7 @@ function tela() {
     return Card({ eyebrow: 'Vendas · visão geral', children: h('p', { style: { color: 'var(--text-muted)' } }, 'Calculando vendas e líquido do Mercado Livre, Shopee e Amazon…') });
   }
   if (erro) {
-    return Card({ eyebrow: 'Vendas · visão geral', children: h('div', {},
+    return Card({ eyebrow: 'Vendas · visão geral', action: acaoVisaoGeralHome(), children: h('div', {},
       h('p', { style: { color: 'var(--danger)' } }, 'Não foi possível montar o resumo agora.'),
       h('button', { className: 'btn btn-secondary btn-sm', attrs: { type: 'button' }, on: { click: () => carregarTudo() } }, 'Tentar de novo')) });
   }
@@ -147,6 +199,7 @@ function tela() {
     return Card({
       eyebrow: 'Vendas · visão geral',
       title: 'Mercado Livre, Shopee e Amazon',
+      action: acaoVisaoGeralHome(),
       children: EmptyState({
         icon: 'calculate', title: 'Nenhuma conta conectada ainda',
         children: 'Conecte o Mercado Livre, a Shopee ou a Amazon em Configurações pra ver aqui o resumo de vendas e líquido das três.',
@@ -193,11 +246,12 @@ function tela() {
 
   return Card({
     eyebrow: 'Vendas · visão geral',
-    title: 'Mercado Livre, Shopee e Amazon juntos (30 dias)',
+    title: `Mercado Livre, Shopee e Amazon juntos (${diasVisaoGeral} dias)`,
+    action: acaoVisaoGeralHome(),
     children: [
       h('div', { className: 'amp-numeros' },
-        cartaoNumero('Vendas (30d)', String(g.vendas)),
-        cartaoNumero('Pedidos (30d)', String(g.pedidos)),
+        cartaoNumero(`Vendas (${diasVisaoGeral}d)`, String(g.vendas)),
+        cartaoNumero(`Pedidos (${diasVisaoGeral}d)`, String(g.pedidos)),
         cartaoNumero('Líquido total', g.liquido == null ? '—' : (g.liquido >= 0 ? '+ ' : '− ') + dinheiro(Math.abs(g.liquido), 'BRL'),
           g.liquido == null ? undefined : (g.liquido >= 0 ? 'var(--success)' : 'var(--danger)')),
         cartaoNumero('No prejuízo', `${g.noPrejuizo} de ${g.totalComCusto}`, g.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
