@@ -820,6 +820,20 @@ function margemForaDeSincroniaComAds() {
   return estado.ads.produtos.length > 0 && Math.abs(diasPeriodoAds() - estado.margem.diasJanelaUsada) > 1;
 }
 
+// Verdadeiro quando o usuário ESCOLHEU à mão um período diferente do
+// relatório de Ads carregado (ver margemForaDeSincroniaComAds acima, que só
+// cobre o caso acidental). Nesse caso o gasto de Ads por unidade não vem de
+// pedido real nenhum — é o total do relatório escalado proporcionalmente
+// pela fração de dias (fatorJanela em contaMargemItem), o que só bate com a
+// realidade se o ritmo de gasto for igual em todo o período do relatório.
+// Pedido do usuário: avisar que esse número é estimado, não exato, e sugerir
+// importar um relatório que já cubra o período certo.
+/** @returns {boolean} */
+function adsEstimadoPorFracaoDeJanela() {
+  return estado.margem.diasEscolhidos != null && estado.ads.produtos.length > 0
+    && Math.abs(diasPeriodoAds() - estado.margem.diasJanelaUsada) > 1;
+}
+
 // Gasto/vendas/pedidos de Ads somados por SKU (uma SKU pode ter mais de uma
 // campanha) — usado pra ratear o gasto de anúncios por unidade vendida e pra
 // mostrar, no detalhamento, quanto da venda daquele produto veio de anúncio.
@@ -1029,6 +1043,7 @@ function blocoVisaoLiquida() {
   }));
 
   const desalinhado = margemForaDeSincroniaComAds();
+  const estimativaAds = !desalinhado && adsEstimadoPorFracaoDeJanela();
 
   return Card({
     eyebrow: 'Amazon · visão geral',
@@ -1042,6 +1057,13 @@ function blocoVisaoLiquida() {
           + 'Clique em "Recalcular margem" pra buscar os pedidos na mesma janela do relatório antes de confiar nesse número.',
       }),
       desalinhado && Button({ variant: 'outline', size: 'sm', children: 'Recalcular margem', on: { click: () => buscarMargem() } }),
+      estimativaAds && Alert({
+        tone: 'info',
+        title: 'Gasto com Ads estimado',
+        children: `O relatório de Ads carregado cobre ${diasPeriodoAds()} dias, mas você escolheu ver ${rotuloJanelaMargem()}. `
+          + 'O valor de Ads abaixo é uma estimativa proporcional aos dias escolhidos, não o gasto real desse período. '
+          + 'Pra ter o número exato, importe um relatório de Ads que cubra exatamente o período que você quer ver.',
+      }),
       h('div', { className: 'amp-numeros' },
         cartaoNumero('Vendas', String(r.vendasTotais)),
         cartaoNumero('Pedidos', String(m.pedidosAnalisados)),
