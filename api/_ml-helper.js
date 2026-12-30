@@ -101,8 +101,13 @@ async function getMlToken(userId) {
 async function mlFetch(userId, pathAndQuery, opts = {}, returnMlUserId = false) {
     let { token, mlUserId } = await getMlToken(userId);
     
+    // Sem timeout aqui, uma chamada do ML que trava arrasta a function
+    // inteira até os 60s da Vercel — nenhum dos orçamentos de tempo do cron
+    // (que só checam ENTRE chamadas) consegue interromper um fetch parado no
+    // meio. Mesmo padrão já usado em _shopee-helper.js.
     let attempt = (t) => fetch(`${ML_BASE}${typeof pathAndQuery === 'function' ? pathAndQuery(mlUserId) : pathAndQuery}`, {
         ...opts,
+        signal: opts.signal || AbortSignal.timeout(15000),
         headers: { ...(opts.headers || {}), Authorization: `Bearer ${t}` },
     });
 
