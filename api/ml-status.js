@@ -2072,6 +2072,12 @@ function dataAdsShopee(epochSeg) {
     const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
     return `${dd}-${mm}-${d.getUTCFullYear()}`;
 }
+// Converte a data de volta pro formato AAAA-MM-DD usado nos baldes por dia
+// (porDia) de pedidos — pra poder somar ads e pedidos pela MESMA chave de dia.
+function dataAdsShopeeParaIso(ddmmaaaa) {
+    const [dd, mm, aaaa] = ddmmaaaa.split('-');
+    return `${aaaa}-${mm}-${dd}`;
+}
 
 // Chamada de Ads que devolve null (em vez de estourar) quando a loja não tem
 // o módulo liberado: anúncio é opcional: a margem sem o gasto de ads ainda é
@@ -2177,16 +2183,37 @@ async function gastoAdsPorItemShopee(userId, deSeg, ateSeg) {
                     const chave = String(c.campaign_id);
                     if (!itensPorCampanha.has(chave)) continue;
 
-                    const acc = porCampanha.get(chave) || { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0 };
+                    const acc = porCampanha.get(chave) || { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0, porDia: {} };
                     for (const m of c.metrics_list || []) {
-                        acc.gasto += Math.abs(numShopee(m.expense) || 0);
-                        acc.cliques += numShopee(m.clicks) || 0;
-                        acc.impressoes += numShopee(m.impression) || 0;
+                        const gastoDia = Math.abs(numShopee(m.expense) || 0);
+                        const cliquesDia = numShopee(m.clicks) || 0;
+                        const impressoesDia = numShopee(m.impression) || 0;
                         // broad_* inclui a venda indireta (comprou outro produto
                         // da loja depois do clique); é o número que a própria
                         // Shopee mostra como resultado da campanha.
-                        acc.pedidosAds += numShopee(m.broad_order) || 0;
-                        acc.gmv += numShopee(m.broad_gmv) || 0;
+                        const pedidosAdsDia = numShopee(m.broad_order) || 0;
+                        const gmvDia = numShopee(m.broad_gmv) || 0;
+                        acc.gasto += gastoDia;
+                        acc.cliques += cliquesDia;
+                        acc.impressoes += impressoesDia;
+                        acc.pedidosAds += pedidosAdsDia;
+                        acc.gmv += gmvDia;
+                        // Balde por dia (AAAA-MM-DD): sem isto, fatiar um período
+                        // menor que o ciclo inteiro (ver fatiarMargemCacheShopee)
+                        // só dava pra aproximar com uma fração linear do total de
+                        // 90 dias — errado sempre que o ritmo de gasto mudou entre
+                        // os meses (ex.: campanha mais forte em out/nov do que em
+                        // dez inflava o valor de "30 dias" bem acima do real).
+                        if (m.date) {
+                            const dia = dataAdsShopeeParaIso(m.date);
+                            const bd = acc.porDia[dia] || { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0 };
+                            bd.gasto += gastoDia;
+                            bd.cliques += cliquesDia;
+                            bd.impressoes += impressoesDia;
+                            bd.pedidosAds += pedidosAdsDia;
+                            bd.gmv += gmvDia;
+                            acc.porDia[dia] = bd;
+                        }
                     }
                     porCampanha.set(chave, acc);
                 }
@@ -2206,7 +2233,7 @@ async function gastoAdsPorItemShopee(userId, deSeg, ateSeg) {
         const fatia = 1 / itens.length;
         for (const itemId of itens) {
             if (!porItem[itemId]) {
-                porItem[itemId] = { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0, rateado: false, campanhas: 0 };
+                porItem[itemId] = { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0, rateado: false, campanhas: 0, porDia: {} };
             }
             porItem[itemId].gasto += acc.gasto * fatia;
             porItem[itemId].cliques += acc.cliques * fatia;
@@ -2215,6 +2242,15 @@ async function gastoAdsPorItemShopee(userId, deSeg, ateSeg) {
             porItem[itemId].gmv += acc.gmv * fatia;
             porItem[itemId].campanhas += 1;
             if (itens.length > 1) porItem[itemId].rateado = true;
+            for (const [dia, bd] of Object.entries(acc.porDia)) {
+                const alvo = porItem[itemId].porDia[dia] || { gasto: 0, cliques: 0, impressoes: 0, pedidosAds: 0, gmv: 0 };
+                alvo.gasto += bd.gasto * fatia;
+                alvo.cliques += bd.cliques * fatia;
+                alvo.impressoes += bd.impressoes * fatia;
+                alvo.pedidosAds += bd.pedidosAds * fatia;
+                alvo.gmv += bd.gmv * fatia;
+                porItem[itemId].porDia[dia] = alvo;
+            }
         }
     }
 
@@ -2641,11 +2677,23 @@ function fatiarMargemCacheShopee(resumoCompleto, diasSolicitados) {
     }
     itens.sort((a, b) => b.unidades - a.unidades);
 
+    // Fração linear do total de 90 dias — só serve de FALLBACK pra cache
+    // salvo antes de 30/12/2026, que não tem o balde por dia do Ads ainda
+    // (ver migração logo abaixo). Errado sempre que o ritmo de gasto muda
+    // entre os meses, por isso o balde por dia é sempre preferido quando existe.
     const fracaoDias = diasSolicitados / resumoCompleto.periodo.dias;
     const adsPorItem = resumoCompleto.adsPorItem
-        ? Object.fromEntries(Object.entries(resumoCompleto.adsPorItem).map(([id, a]) => [id, {
-            ...a, gasto: a.gasto * fracaoDias, cliques: a.cliques * fracaoDias, impressoes: a.impressoes * fracaoDias, gmv: a.gmv * fracaoDias,
-        }]))
+        ? Object.fromEntries(Object.entries(resumoCompleto.adsPorItem).map(([id, a]) => {
+            if (!a.porDia) {
+                return [id, { ...a, gasto: a.gasto * fracaoDias, cliques: a.cliques * fracaoDias, impressoes: a.impressoes * fracaoDias, gmv: a.gmv * fracaoDias }];
+            }
+            let gasto = 0, cliques = 0, impressoes = 0, pedidosAds = 0, gmv = 0;
+            for (const [dia, bd] of Object.entries(a.porDia)) {
+                if (!dentroDoPeriodo(dia)) continue;
+                gasto += bd.gasto; cliques += bd.cliques; impressoes += bd.impressoes; pedidosAds += bd.pedidosAds; gmv += bd.gmv;
+            }
+            return [id, { ...a, gasto, cliques, impressoes, pedidosAds, gmv }];
+        }))
         : null;
     const ads = resumoCompleto.ads
         ? { ...resumoCompleto.ads, gastoLoja: resumoCompleto.ads.gastoLoja != null ? resumoCompleto.ads.gastoLoja * fracaoDias : null }
