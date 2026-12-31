@@ -6,6 +6,13 @@
  * tarefas e sem reputação (removidos a pedido do usuário, que achou a versão
  * anterior poluída).
  *
+ * Afiliados do Mercado Livre não tem API pública (confirmado por pesquisa) —
+ * o custo vem de um relatório .xlsx importado manualmente (Vendas com
+ * afiliados → Relatório de campanhas → Baixar relatório, provider=ml-afiliados
+ * em api/ml-status.js). Vem com um bucket por dia de cada anúncio, igual ao
+ * Ads, e é diluído em TODAS as vendas do produto no período escolhido (não só
+ * as atribuídas a afiliado), mesma ideia já usada pra Ads.
+ *
  * Os números da conta vêm de /api/ml-market?action=resumo-cache&dias=N: um
  * cron pré-calcula em segundo plano os 90 dias completos (todo pedido e todo
  * anúncio que vendeu, não só os 10 que mais venderam — não cabe num único
@@ -59,10 +66,16 @@ const CACHE_HORAS_ADS = 6;
 
 // Exportado (junto com abrir/resumoLiquidoMl) pro painel consolidado da
 // página inicial (home-resumo.js) reusar a MESMA busca/conta.
+/** @typedef {{ custo: number, unidades: number, pedidos: number }} DiaDeAfiliado
+ * @typedef {{ custoTotal: number, unidadesAfiliado: number, pedidosAfiliado: number, porDia: Record<string, DiaDeAfiliado> }} AfiliadoPorItem
+ */
+
 /** @type {{ resumo: Resumo | null, em: number | null, carregando: boolean, erro: string | null,
  *   dias: number, custos: Record<string, number>, impostoPct: number, erroCustos: string | null, custosCarregados: boolean,
  *   calculandoEmSegundoPlano: boolean,
  *   ads: { carregando: boolean, painel: any | null, ordenar: { coluna: string, desc: boolean } },
+ *   afiliados: { carregando: boolean, carregado: boolean, enviando: boolean, erro: string | null,
+ *     porItem: Record<string, AfiliadoPorItem>, periodoInicio: string | null, periodoFim: string | null },
  *   ui: { custoAberto: boolean, anunciosAberto: boolean, detalheId: string | null, filtroMargem: string, faixaMargem: string } }} */
 export const estado = {
   resumo: null, em: null, carregando: false, erro: null,
@@ -75,6 +88,10 @@ export const estado = {
   // atendido no painel da Amazon, pra achar rápido o que está com ACOS alto
   // ou vendas no negativo sem rolar a lista toda.
   ads: { carregando: false, painel: null, ordenar: { coluna: 'resultado', desc: false } },
+  // Sem API pública de Afiliados do ML: porItem vem do relatório .xlsx que o
+  // usuário importa à mão (ver blocoUploadAfiliadosMl), guardado no servidor
+  // em ml_afiliados_relatorio — carregado uma vez por abertura da tela.
+  afiliados: { carregando: false, carregado: false, enviando: false, erro: null, porItem: {}, periodoInicio: null, periodoFim: null },
   ui: { custoAberto: false, anunciosAberto: false, detalheId: null, filtroMargem: '', faixaMargem: '' },
 };
 
@@ -251,6 +268,120 @@ function mapaAnunciosAds() {
   return mapa;
 }
 
+// ── Afiliados (sem API pública — importado via .xlsx) ────────────────
+
+/** Igual api(), mas devolve { error } em vez de sumir com o motivo da falha
+ * — upload de arquivo precisa mostrar POR QUE foi recusado. */
+function apiComErro() {
+  return /** @type {any} */ (window).mlApiFetchComErro;
+}
+
+export async function buscarAfiliadosSeNecessario() {
+  if (estado.afiliados.carregando || estado.afiliados.carregado) return;
+  const chamar = api();
+  if (typeof chamar !== 'function') return;
+  estado.afiliados.carregando = true;
+  desenhar();
+  const r = await chamar('/api/ml-status?provider=ml-afiliados', 15000);
+  estado.afiliados.carregando = false;
+  estado.afiliados.carregado = true;
+  if (r && r.conectado) {
+    estado.afiliados.porItem = r.porItem || {};
+    estado.afiliados.periodoInicio = r.periodoInicio || null;
+    estado.afiliados.periodoFim = r.periodoFim || null;
+  }
+  desenhar();
+}
+
+/** Soma o custo de afiliado de um anúncio só nos dias dentro do período de
+ * vendas escolhido — mesma ideia do dia-a-dia já usado pros Ads/Shopee, pra
+ * não diluir custo de um dia fora da janela que o usuário está vendo.
+ * @param {string} itemId @param {string} de @param {string} ate @returns {number} */
+function custoAfiliadoNoPeriodo(itemId, de, ate) {
+  const dados = estado.afiliados.porItem[itemId];
+  if (!dados) return 0;
+  let soma = 0;
+  for (const [dia, b] of Object.entries(dados.porDia)) {
+    if (dia >= de && dia <= ate) soma += b.custo;
+  }
+  return soma;
+}
+
+/** @param {Event} e */
+async function onArquivoAfiliadosMl(e) {
+  const input = /** @type {HTMLInputElement} */ (e.target);
+  const file = input.files && input.files[0];
+  if (!file) return;
+
+  estado.afiliados.erro = null;
+  estado.afiliados.enviando = true;
+  desenhar();
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binario = '';
+  const tamanhoBloco = 0x8000;
+  for (let i = 0; i < bytes.length; i += tamanhoBloco) {
+    binario += String.fromCharCode(.../** @type {any} */ (bytes.subarray(i, i + tamanhoBloco)));
+  }
+  const arquivoBase64 = btoa(binario);
+
+  const chamar = apiComErro();
+  const r = typeof chamar === 'function'
+    ? await chamar('/api/ml-status?provider=ml-afiliados&action=upload', 30000, { method: 'POST', body: JSON.stringify({ arquivoBase64 }) })
+    : { error: 'Sessão não inicializada. Recarregue a página (F5).' };
+
+  estado.afiliados.enviando = false;
+  input.value = '';
+  if (!r || r.error || !r.ok) {
+    estado.afiliados.erro = (r && r.error) || 'Não consegui importar esse arquivo agora. Tente de novo em instantes.';
+    desenhar();
+    return;
+  }
+
+  estado.afiliados.carregado = false;
+  await buscarAfiliadosSeNecessario();
+  desenhar();
+}
+
+function totalCustoAfiliados() {
+  return Object.values(estado.afiliados.porItem).reduce((s, d) => s + d.custoTotal, 0);
+}
+
+function blocoUploadAfiliadosMl() {
+  const idInput = 'mlp-afiliados-input';
+  return h('div', { style: { marginTop: 'var(--space-3)' } },
+    h('input', {
+      attrs: { type: 'file', accept: '.xlsx', id: idInput },
+      style: { display: 'none' },
+      on: { change: onArquivoAfiliadosMl },
+    }),
+    Button({
+      variant: 'outline', size: 'sm', iconLeft: 'upload_file',
+      children: estado.afiliados.enviando ? 'Enviando…' : 'Importar relatório de Afiliados (.xlsx)',
+      disabled: estado.afiliados.enviando,
+      on: { click: () => { const el = document.getElementById(idInput); if (el instanceof HTMLInputElement) el.click(); } },
+    }),
+    h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: 'var(--space-2)' } },
+      'Baixe em Vendas com afiliados → Relatório de campanhas → Baixar relatório, e importe esse arquivo aqui sempre que quiser atualizar.'));
+}
+
+function blocoAfiliadosMl() {
+  const a = estado.afiliados;
+  const temDados = Object.keys(a.porItem).length > 0;
+  return Card({
+    compact: true,
+    eyebrow: 'Mercado Livre · Afiliados' + (temDados && a.periodoInicio && a.periodoFim ? ` · ${diaCurto(a.periodoInicio)} a ${diaCurto(a.periodoFim)}` : ''),
+    children: h('div', {},
+      temDados
+        ? h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } },
+          `Custo com afiliados no período importado: ${reais(totalCustoAfiliados())} — já descontado, diluído entre todas as vendas de cada produto, no líquido acima.`)
+        : h('p', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' } },
+          'O Mercado Livre não tem API pública para Afiliados. Importe o relatório de campanhas aqui pra descontar esse custo do líquido por anúncio.'),
+      a.erro ? Alert({ tone: 'danger', title: 'Não consegui importar', children: a.erro }) : null,
+      blocoUploadAfiliadosMl()),
+  });
+}
+
 // ── Lucro por anúncio ─────────────────────────────────────────────────
 
 /**
@@ -271,13 +402,14 @@ function contaDoItem(i) {
 // anúncio patrocinado — mesma ideia do resumoLiquidoMargem() do painel da
 // Amazon, mas sem a complicação de amostra parcial (o resumo do ML já vem
 // completo, não paginado aos poucos).
-/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean }} */
+/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean, temAfiliado: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean, temAlgumAfiliado: boolean }} */
 export function resumoLiquidoMl() {
   const r = /** @type {Resumo} */ (estado.resumo);
   const mapaAds = mapaAnunciosAds();
   const linhas = [];
   const semCustoTitulos = [];
   let temAlgumAds = false;
+  let temAlgumAfiliado = false;
 
   for (const i of r.vendas.topItens) {
     const c = contaDoItem(i);
@@ -286,23 +418,38 @@ export function resumoLiquidoMl() {
     let lucroTotal = c.lucro;
     let lucroPct = c.margemPct;
     let temAds = false;
+    // Receita usada pra recalcular a % final — a mesma base do Ads quando
+    // houver (período próprio do painel de Patrocinados), senão a receita do
+    // item no período de vendas escolhido.
+    let receitaBase = i.precoMedio != null ? i.precoMedio * i.unidades : 0;
     if (anuncio) {
       const contaAds = contaDoAnuncio(anuncio, { custoUn: estado.custos[i.id], impostoPct: estado.impostoPct, margemMinimaPct: 10 });
       if (contaAds.lucroPosAds != null && anuncio.metricas.investimento > 0) {
         lucroTotal = contaAds.lucroPosAds;
         lucroPct = contaAds.margemPosAdsPct != null ? contaAds.margemPosAdsPct : lucroPct;
+        receitaBase = contaAds.receitaTotal;
         temAds = true;
         temAlgumAds = true;
       }
     }
-    linhas.push({ id: i.id, titulo: i.titulo, link: i.link, unidades: i.unidades, lucroTotal, lucroPct, temAds });
+    // Afiliados: mesma ideia do Ads — custo total do período diluído em TODAS
+    // as vendas do produto, subtraído em bloco do lucro (não por unidade).
+    let temAfiliado = false;
+    const custoAfiliado = custoAfiliadoNoPeriodo(i.id, r.periodo.de, r.periodo.ate);
+    if (custoAfiliado > 0) {
+      lucroTotal -= custoAfiliado;
+      if (receitaBase > 0) lucroPct = lucroTotal / receitaBase;
+      temAfiliado = true;
+      temAlgumAfiliado = true;
+    }
+    linhas.push({ id: i.id, titulo: i.titulo, link: i.link, unidades: i.unidades, lucroTotal, lucroPct, temAds, temAfiliado });
   }
 
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
   const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
   return {
     vendasTotais: r.vendas.unidades, pedidos: r.vendas.pedidos, linhas, liquidoTotal, noPrejuizo,
-    semCustoCount: semCustoTitulos.length, semCustoTitulos, temAlgumAds,
+    semCustoCount: semCustoTitulos.length, semCustoTitulos, temAlgumAds, temAlgumAfiliado,
   };
 }
 
@@ -376,7 +523,7 @@ function blocoVisaoLiquidaMl(r) {
       children: EmptyState({
         icon: 'calculate',
         title: 'Cadastre o custo dos produtos',
-        children: 'Abra "Cadastrar custo por produto" abaixo e preencha o custo de cada um pra ver aqui o líquido real, já descontando comissão, frete, imposto e Ads.',
+        children: 'Abra "Cadastrar custo por produto" abaixo e preencha o custo de cada um pra ver aqui o líquido real, já descontando comissão, frete, imposto, Ads e Afiliados.',
       }),
     });
   }
@@ -404,7 +551,7 @@ function blocoVisaoLiquidaMl(r) {
         attrs: { type: 'button', 'aria-label': `Ver detalhamento do líquido de ${l.titulo}` },
         on: { click: () => { estado.ui.detalheId = l.id; desenhar(); } },
       },
-        (positivo ? '+ ' : '− ') + reais(Math.abs(l.lucroTotal)) + (l.temAds ? ' *' : ''),
+        (positivo ? '+ ' : '− ') + reais(Math.abs(l.lucroTotal)) + (l.temAds ? ' *' : '') + (l.temAfiliado ? ' †' : ''),
         h('span', { className: 'amp-liquido-margem' }, margemPct(l.lucroPct) + ' por unidade')),
       h('div', { className: 'amp-liquido-trilha' },
         h('div', { className: 'amp-liquido-meio' }),
@@ -438,7 +585,7 @@ function blocoVisaoLiquidaMl(r) {
           ],
         })),
       lista,
-      h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.75rem' } }, 'Clique em um anúncio pra ver o detalhamento completo (preço, comissão, frete, imposto, custo e Ads).'),
+      h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.75rem' } }, 'Clique em um anúncio pra ver o detalhamento completo (preço, comissão, frete, imposto, custo, Ads e Afiliados).'),
       // O cartão "Falta cadastro" acima já avisa o total; aqui vai o nome de
       // cada um, pra quem quiser saber qual produto cadastrar sem esperar
       // abrir "Cadastrar custo por produto" pra descobrir.
@@ -446,6 +593,8 @@ function blocoVisaoLiquidaMl(r) {
         `Sem custo cadastrado: ${res.semCustoTitulos.join(', ')}.`),
       res.temAlgumAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.35rem' } },
         '* já descontando Ads, no período PRÓPRIO do painel de Patrocinados (pode não ser o mesmo período de vendas escolhido acima).'),
+      res.temAlgumAfiliado && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.35rem' } },
+        '† já descontando o custo de Afiliados, diluído entre todas as vendas do produto no período escolhido acima.'),
     ],
   });
 }
@@ -478,8 +627,22 @@ function modalDetalheMl() {
   const contaAds = anuncio ? contaDoAnuncio(anuncio, { custoUn, impostoPct: estado.impostoPct, margemMinimaPct: 10 }) : null;
   const temAds = !!(contaAds && anuncio.metricas.investimento > 0);
   const adsUn = temAds ? (anuncio.metricas.unidadesAds > 0 ? anuncio.metricas.investimento / contaAds.unidadesTotais : 0) : 0;
-  const lucroFinal = temAds ? contaAds.lucroPosAds : (c ? c.lucro : null);
+
+  const custoAfiliadoTotal = custoAfiliadoNoPeriodo(i.id, r.periodo.de, r.periodo.ate);
+  const temAfiliado = custoAfiliadoTotal > 0;
+  const afiliadoUn = temAfiliado ? custoAfiliadoTotal / i.unidades : 0;
+  const receitaBase = temAds ? contaAds.receitaTotal : (i.precoMedio != null ? i.precoMedio * i.unidades : 0);
+
+  let lucroFinal = temAds ? contaAds.lucroPosAds : (c ? c.lucro : null);
+  let pctFinal = temAds ? contaAds.margemPosAdsPct : (c ? c.margemPct : null);
+  if (lucroFinal != null && temAfiliado) {
+    lucroFinal -= custoAfiliadoTotal;
+    if (receitaBase > 0) pctFinal = lucroFinal / receitaBase;
+  }
   const lucroPositivo = lucroFinal != null && lucroFinal >= 0;
+  const denominadorFinal = temAds ? Math.max(1, contaAds.unidadesTotais) : Math.max(1, i.unidades);
+  const rotulosFinal = [temAds && 'Ads', temAfiliado && 'Afiliados'].filter(Boolean);
+  const rotuloFinal = rotulosFinal.length ? `Líquido final (com ${rotulosFinal.join(' e ')})` : 'Líquido';
 
   const cartao = h('div', { className: 'modal-card', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'mlp-detalhe-titulo' } },
     h('div', { className: 'modal-header' },
@@ -493,13 +656,16 @@ function modalDetalheMl() {
       linhaDetalhe('(−) Frete', i.freteUn != null ? reais(i.freteUn) : 'não lido'),
       imposto != null && linhaDetalhe('(−) Imposto sobre a venda (' + num(estado.impostoPct) + '%)', reais(imposto)),
       linhaDetalhe('(−) Custo do produto', custoUn != null ? reais(custoUn) : '—'),
-      c && linhaDetalhe(temAds ? '= Líquido antes de Ads' : 'Líquido', dinheiro(c.margemUn),
-        { forte: !temAds, total: !temAds, sufixo: margemPct(c.margemPct), cor: temAds ? undefined : (c.margemUn >= 0 ? 'var(--success)' : 'var(--danger)') }),
+      c && linhaDetalhe((temAds || temAfiliado) ? '= Líquido antes de Ads/Afiliados' : 'Líquido', dinheiro(c.margemUn),
+        { forte: !(temAds || temAfiliado), total: !(temAds || temAfiliado), sufixo: margemPct(c.margemPct), cor: (temAds || temAfiliado) ? undefined : (c.margemUn >= 0 ? 'var(--success)' : 'var(--danger)') }),
       temAds && linhaDetalhe('(−) Gasto com Ads (por unidade)', dinheiro(adsUn)),
-      temAds && linhaDetalhe('Líquido final (com Ads)', dinheiro((lucroFinal || 0) / Math.max(1, contaAds.unidadesTotais)),
-        { forte: true, total: true, sufixo: margemPct(contaAds.margemPosAdsPct), cor: lucroPositivo ? 'var(--success)' : 'var(--danger)' })),
+      temAfiliado && linhaDetalhe('(−) Gasto com Afiliados (por unidade)', dinheiro(afiliadoUn)),
+      (temAds || temAfiliado) && linhaDetalhe(rotuloFinal, dinheiro((lucroFinal || 0) / denominadorFinal),
+        { forte: true, total: true, sufixo: margemPct(pctFinal), cor: lucroPositivo ? 'var(--success)' : 'var(--danger)' })),
     temAds && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
       `Nesse anúncio, Ads investiu ${reais(anuncio.metricas.investimento)} e gerou ${reais(anuncio.metricas.receitaAds)} em vendas atribuídas — ACOS de ${acos(anuncio.metricas.investimento, anuncio.metricas.receitaAds)}, no período próprio do painel de Patrocinados.`),
+    temAfiliado && h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
+      `Custo de Afiliados no período de vendas escolhido: ${reais(custoAfiliadoTotal)}, diluído entre as ${i.unidades} venda(s) deste produto nesses dias.`),
     i.link && h('p', { style: { marginTop: '0.75rem' } },
       h('a', { className: 'mlp-link', attrs: { href: i.link, target: '_blank', rel: 'noopener' } }, 'Ver anúncio no Mercado Livre')),
     h('p', { style: { color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.5rem' } },
@@ -799,7 +965,7 @@ function tela() {
       h('p', { className: 'mlp-sub' }, r
         ? 'Últimos ' + r.periodo.dias + ' dias, de ' + diaCurto(r.periodo.de) + ' a ' + diaCurto(r.periodo.ate)
           + (atualizado ? ' · dados das ' + atualizado : '')
-        : 'Quanto sobra líquido por anúncio, depois de comissão, frete, imposto, custo e Ads.')),
+        : 'Quanto sobra líquido por anúncio, depois de comissão, frete, imposto, custo, Ads e Afiliados.')),
     h('div', { className: 'mlp-acoes' },
       Button({ variant: 'outline', iconLeft: 'refresh', children: estado.carregando ? 'Atualizando…' : 'Atualizar',
         disabled: estado.carregando, on: { click: () => { buscar(); } } })));
@@ -844,6 +1010,7 @@ function tela() {
       : null,
     blocoVisaoLiquidaMl(r),
     blocoAnunciosMl(),
+    blocoAfiliadosMl(),
     blocoMargemMl(r),
     modalDetalheMl());
 }
@@ -873,6 +1040,7 @@ export async function abrir() {
   desenhar();
   carregarCustos();
   buscarPainelAdsSeNecessario();
+  buscarAfiliadosSeNecessario();
   if (!cache) await buscar();
 }
 
