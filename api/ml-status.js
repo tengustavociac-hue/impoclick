@@ -5,6 +5,7 @@ const { amazonFetch, AMAZON_MARKETPLACE_ID } = require('./_amazon-helper');
 const { conferirRelatorioGasto } = require('./_amazon-ads-helper');
 const { shopeeFetch, getShopeeToken } = require('./_shopee-helper');
 const { tinyFetch, normalizarProdutoTiny } = require('./_tiny-helper');
+const { lerRelatorioAfiliadosMl } = require('./_xlsx-helper');
 
 // Amazon (?provider=amazon) mora aqui pelo mesmo motivo do comentário acima:
 // teto de 12 funções da Vercel. Nada do Mercado Livre abaixo foi alterado —
@@ -2956,6 +2957,122 @@ async function tratarAmazonAds(req, res) {
     return await statusAmazonAds(req, res, userId);
 }
 
+// ── Afiliados do Mercado Livre (custo por anúncio) ──────────────────────
+// Sem API pública pro programa de Afiliados do ML (confirmado: não existe
+// endpoint documentado nem de relatório nem de link) — o usuário baixa o
+// relatório de campanhas (.xlsx) em vendedores.mercadolivre.com.br/seller-
+// affiliates/orders e importa aqui. O custo é salvo por ANÚNCIO (item_id) e
+// por DIA, pra poder recortar qualquer período sem reimportar — mesma
+// técnica usada pro Ads da Shopee (ver gastoAdsPorItemShopee acima): uma
+// fração linear do total inflaria/subestimaria sempre que o ritmo de vendas
+// por afiliado mudasse entre os meses.
+
+async function statusMlAfiliados(req, res, userId) {
+    const { data: linhas, error } = await supabaseAdmin
+        .from('ml_afiliados_relatorio')
+        .select('item_id, custo_total, unidades_afiliado, pedidos_afiliado, por_dia, periodo_inicio, periodo_fim, atualizado_em')
+        .eq('user_id', userId);
+    if (error) return res.status(500).json({ error: error.message });
+    if (!linhas || !linhas.length) return res.json({ conectado: false });
+
+    const porItem = {};
+    for (const l of linhas) {
+        porItem[l.item_id] = {
+            custoTotal: Number(l.custo_total) || 0,
+            unidadesAfiliado: Number(l.unidades_afiliado) || 0,
+            pedidosAfiliado: Number(l.pedidos_afiliado) || 0,
+            porDia: l.por_dia || {},
+        };
+    }
+    res.json({
+        conectado: true,
+        periodoInicio: linhas[0].periodo_inicio,
+        periodoFim: linhas[0].periodo_fim,
+        atualizadoEm: linhas[0].atualizado_em,
+        porItem,
+    });
+}
+
+// Upload manual do relatório de campanhas de Afiliados (.xlsx exportado do
+// painel do ML) — o front manda o arquivo inteiro em base64 porque o parser
+// (ver _xlsx-helper.js) roda aqui, não no navegador (evita puxar uma lib de
+// terceiros só pro front ler .xlsx). Sobrescreve tudo que havia antes, igual
+// o upload de CSV da Amazon Ads faz.
+async function uploadMlAfiliados(req, res, userId) {
+    let body = req.body;
+    if (typeof body === 'string') {
+        try { body = JSON.parse(body); } catch (e) { body = {}; }
+    }
+    body = body || {};
+    const arquivoBase64 = body.arquivoBase64;
+    if (!arquivoBase64 || typeof arquivoBase64 !== 'string') return res.status(400).json({ error: 'Nenhum arquivo recebido.' });
+    // Bem acima do que um relatório de 90 dias gera (o de referência, com 416
+    // vendas, tinha 30 KB) — só pra não deixar passar um upload sem limite.
+    if (arquivoBase64.length > 10 * 1024 * 1024) return res.status(400).json({ error: 'Arquivo grande demais.' });
+
+    let relatorio;
+    try {
+        relatorio = lerRelatorioAfiliadosMl(arquivoBase64);
+    } catch (err) {
+        return res.status(400).json({ error: 'Não consegui ler esse arquivo. Confira se é o relatório de campanhas (.xlsx) baixado em Vendas com afiliados > Relatório de campanhas.' });
+    }
+    if (!relatorio.linhas.length) return res.status(400).json({ error: 'O relatório não tem nenhuma venda de afiliado no período.' });
+
+    const porItem = new Map();
+    for (const l of relatorio.linhas) {
+        if (!l.idProduto) continue;
+        const custo = l.unidades * l.tarifaPorUnidade;
+        let acc = porItem.get(l.idProduto);
+        if (!acc) { acc = { custoTotal: 0, unidadesAfiliado: 0, pedidosAfiliado: 0, porDia: {} }; porItem.set(l.idProduto, acc); }
+        acc.custoTotal += custo;
+        acc.unidadesAfiliado += l.unidades;
+        acc.pedidosAfiliado += 1;
+        const dia = l.data && /^\d{4}-\d{2}-\d{2}$/.test(l.data) ? l.data : null;
+        if (dia) {
+            const bd = acc.porDia[dia] || { custo: 0, unidades: 0, pedidos: 0 };
+            bd.custo += custo; bd.unidades += l.unidades; bd.pedidos += 1;
+            acc.porDia[dia] = bd;
+        }
+    }
+
+    const linhasParaSalvar = [...porItem.entries()].map(([itemId, acc]) => ({
+        user_id: userId,
+        item_id: itemId,
+        custo_total: acc.custoTotal,
+        unidades_afiliado: acc.unidadesAfiliado,
+        pedidos_afiliado: acc.pedidosAfiliado,
+        por_dia: acc.porDia,
+        periodo_inicio: relatorio.periodoInicio,
+        periodo_fim: relatorio.periodoFim,
+        atualizado_em: new Date().toISOString(),
+    }));
+
+    const { error: erroDelete } = await supabaseAdmin.from('ml_afiliados_relatorio').delete().eq('user_id', userId);
+    if (erroDelete) return res.status(500).json({ error: erroDelete.message });
+    const { error: erroInsert } = await supabaseAdmin.from('ml_afiliados_relatorio').insert(linhasParaSalvar);
+    if (erroInsert) return res.status(500).json({ error: erroInsert.message });
+
+    res.json({ ok: true, itens: linhasParaSalvar.length, vendas: relatorio.linhas.length });
+}
+
+async function tratarMlAfiliados(req, res) {
+    if (req.method === 'POST' && req.query.action === 'upload') {
+        const userId = await requireAccess(req, res);
+        if (!userId) return;
+        return await uploadMlAfiliados(req, res, userId);
+    }
+    if (req.method === 'DELETE') {
+        const userId = await getVerifiedUserId(req);
+        if (!userId) return res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
+        const { error } = await supabaseAdmin.from('ml_afiliados_relatorio').delete().eq('user_id', userId);
+        if (error) return res.status(500).json({ error: error.message });
+        return res.json({ disconnected: true });
+    }
+    const userId = await requireAccess(req, res);
+    if (!userId) return;
+    return await statusMlAfiliados(req, res, userId);
+}
+
 // ── Custos de produto (tabela unificada por SKU) ────────────────────────
 // Pedido do usuário: cadastrar o custo UMA vez por SKU e reusar em Amazon,
 // Shopee e Mercado Livre, em vez de repetir por plataforma. O custo em si
@@ -3340,6 +3457,10 @@ module.exports = async (req, res) => {
 
     if (req.query && req.query.provider === 'amazon-ads') {
         return await tratarAmazonAds(req, res);
+    }
+
+    if (req.query && req.query.provider === 'ml-afiliados') {
+        return await tratarMlAfiliados(req, res);
     }
 
     if (req.query && req.query.provider === 'amazon') {
