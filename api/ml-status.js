@@ -3021,9 +3021,12 @@ async function uploadMlAfiliados(req, res, userId) {
     const porItem = new Map();
     for (const l of relatorio.linhas) {
         if (!l.idProduto) continue;
+        // o relatório de Afiliados traz o ID do produto sem o prefixo "MLB"
+        // (ex: "3967093393"), mas os anúncios no resto do painel usam "MLB3967093393".
+        const idItem = /^\d+$/.test(l.idProduto) ? ("MLB" + l.idProduto) : l.idProduto;
         const custo = l.unidades * l.tarifaPorUnidade;
-        let acc = porItem.get(l.idProduto);
-        if (!acc) { acc = { custoTotal: 0, unidadesAfiliado: 0, pedidosAfiliado: 0, porDia: {} }; porItem.set(l.idProduto, acc); }
+        let acc = porItem.get(idItem);
+        if (!acc) { acc = { custoTotal: 0, unidadesAfiliado: 0, pedidosAfiliado: 0, porDia: {} }; porItem.set(idItem, acc); }
         acc.custoTotal += custo;
         acc.unidadesAfiliado += l.unidades;
         acc.pedidosAfiliado += 1;
