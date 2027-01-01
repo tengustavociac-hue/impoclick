@@ -345,8 +345,11 @@ export function resumoLiquidoMargem() {
   // preencher um campo que não resolveria nada.
   const semCustoCount = estado.margem.itens.filter((it) =>
     it.taxaMediaUn != null && (it.precoMedioUn || 0) > 0 && estado.custos[CHAVE_CUSTO(it.id)] == null).length;
+  // Média simples das margens (%) de cada produto — não ponderada por venda —
+  // pra dar uma noção rápida de "quantos % eu tô recebendo em média".
+  const pctMedia = linhas.length ? linhas.reduce((s, l) => s + l.lucroPct, 0) / linhas.length : null;
   return {
-    vendasTotais, linhas, liquidoTotal, noPrejuizo, gastoAdsTotal, semCustoCount,
+    vendasTotais, linhas, liquidoTotal, noPrejuizo, gastoAdsTotal, semCustoCount, pctMedia,
     moeda: (linhas[0] && linhas[0].moeda) || null,
   };
 }
@@ -497,9 +500,10 @@ function blocoVisaoLiquida() {
     action: acaoVisaoGeralShopee(),
     children: [
       h('div', { className: 'shp-numeros' },
-        cartaoNumero(`Unidades (${m.dias}d)`, String(r.vendasTotais)),
-        cartaoNumero(`Pedidos (${m.dias}d)`, String(m.pedidosAnalisados)),
+        cartaoNumero('Vendas', String(r.vendasTotais)),
+        cartaoNumero('Pedidos', String(m.pedidosAnalisados)),
         cartaoNumero('Líquido total', (r.liquidoTotal >= 0 ? '+ ' : '− ') + dinheiro(Math.abs(r.liquidoTotal), r.moeda), r.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
+        cartaoNumero('Porcentagem média', r.pctMedia != null ? `${(r.pctMedia * 100).toFixed(1).replace('.', ',')}%` : '—', r.pctMedia != null && r.pctMedia < 0 ? 'var(--danger)' : undefined),
         cartaoNumero('No prejuízo', `${r.noPrejuizo} de ${r.linhas.length}`, r.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
       lista,
       h('p', { className: 'shp-nota' }, 'Clique em um produto pra ver o detalhamento completo (preço, tarifa, imposto, custo e anúncios).'),

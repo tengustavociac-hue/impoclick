@@ -903,7 +903,7 @@ function contaMargemItem(it) {
 // Ads) só dos SKUs com custo cadastrado — junta tudo que o usuário pediu
 // pra ver numa pergunta só: "estou perdendo dinheiro?". Quem ainda não tem
 // custo cadastrado fica de fora da conta (sem custo não dá pra saber).
-/** @returns {{ vendasTotais: number, linhas: Array<{ sku: string, unidades: number, moeda: string | null, lucroTotal: number, lucroPct: number, amostraIncompleta: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, moeda: string | null }} */
+/** @returns {{ vendasTotais: number, linhas: Array<{ sku: string, unidades: number, moeda: string | null, lucroTotal: number, lucroPct: number, amostraIncompleta: boolean }>, liquidoTotal: number, noPrejuizo: number, pctMedia: number | null, semCustoCount: number, moeda: string | null }} */
 export function resumoLiquidoMargem() {
   const vendasTotais = estado.margem.itens.reduce((s, it) => s + it.unidades, 0);
   const linhas = [];
@@ -919,7 +919,10 @@ export function resumoLiquidoMargem() {
   }
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
   const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
-  return { vendasTotais, linhas, liquidoTotal, noPrejuizo, semCustoCount: estado.margem.itens.length - linhas.length, moeda: (linhas[0] && linhas[0].moeda) || null };
+  // Média simples das margens (%) de cada produto — não ponderada por venda —
+  // pra dar uma noção rápida de "quantos % eu tô recebendo em média".
+  const pctMedia = linhas.length ? linhas.reduce((s, l) => s + l.lucroPct, 0) / linhas.length : null;
+  return { vendasTotais, linhas, liquidoTotal, noPrejuizo, pctMedia, semCustoCount: estado.margem.itens.length - linhas.length, moeda: (linhas[0] && linhas[0].moeda) || null };
 }
 
 /** @param {string} rotulo @param {string} valor @param {string} [cor] @param {string} [nota] */
@@ -1072,6 +1075,7 @@ function blocoVisaoLiquida() {
         cartaoNumero('Vendas', String(r.vendasTotais)),
         cartaoNumero('Pedidos', String(m.pedidosAnalisados)),
         cartaoNumero('Líquido total', (r.liquidoTotal >= 0 ? '+ ' : '− ') + dinheiro(Math.abs(r.liquidoTotal), r.moeda), r.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
+        cartaoNumero('Porcentagem média', r.pctMedia != null ? `${(r.pctMedia * 100).toFixed(1).replace('.', ',')}%` : '—', r.pctMedia != null && r.pctMedia < 0 ? 'var(--danger)' : undefined),
         cartaoNumero('No prejuízo', `${r.noPrejuizo} de ${r.linhas.length}`, r.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)')),
       lista,
       h('p', { style: { color: 'var(--text-muted)', fontSize: '0.78rem', marginTop: '0.75rem' } }, 'Clique em um produto pra ver o detalhamento completo (preço, taxa, imposto, custo e Ads).'),
@@ -1113,6 +1117,7 @@ function celulaCustoMargem(it) {
   // detalhe pra não poluir cada linha da tabela — ver modalDetalheTaxa().
   const amostraIncompleta = estado.margem.cortado && c.adsUn > 0;
   const lucroDestaque = amostraIncompleta ? c.lucroPreAdsUn : c.lucroUn;
+  const pctDestaque = amostraIncompleta ? c.lucroPreAdsPct : c.lucroPct;
   const lucro = lucroDestaque >= 0;
   return h('div', {}, campoCusto,
     h('button', {
@@ -1121,7 +1126,7 @@ function celulaCustoMargem(it) {
       attrs: { 'aria-label': 'Ver detalhamento completo do líquido de ' + it.sku },
       on: { click: () => { estado.margem.detalheSku = it.sku; desenhar(); } },
       style: { color: lucro ? 'var(--success)' : 'var(--danger)', fontSize: '0.85rem', fontWeight: '600' },
-    }, `${lucro ? 'Lucro' : 'Prejuízo'} líquido: ${dinheiro(Math.abs(lucroDestaque), it.moeda)}${amostraIncompleta ? ' *' : ''}`));
+    }, `${lucro ? 'Lucro' : 'Prejuízo'} líquido: ${dinheiro(Math.abs(lucroDestaque), it.moeda)} (${(pctDestaque * 100).toFixed(1).replace('.', ',')}%)${amostraIncompleta ? ' *' : ''}`));
 }
 
 /** @param {ItemMargem} it */

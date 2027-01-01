@@ -405,7 +405,7 @@ function contaDoItem(i) {
 // anúncio patrocinado — mesma ideia do resumoLiquidoMargem() do painel da
 // Amazon, mas sem a complicação de amostra parcial (o resumo do ML já vem
 // completo, não paginado aos poucos).
-/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean, temAfiliado: boolean }>, liquidoTotal: number, noPrejuizo: number, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean, temAlgumAfiliado: boolean }} */
+/** @returns {{ vendasTotais: number, pedidos: number, linhas: Array<{ id: string, titulo: string, link: string | null, unidades: number, lucroTotal: number, lucroPct: number, temAds: boolean, temAfiliado: boolean }>, liquidoTotal: number, noPrejuizo: number, pctMedia: number | null, semCustoCount: number, semCustoTitulos: string[], temAlgumAds: boolean, temAlgumAfiliado: boolean }} */
 export function resumoLiquidoMl() {
   const r = /** @type {Resumo} */ (estado.resumo);
   const mapaAds = mapaAnunciosAds();
@@ -450,8 +450,11 @@ export function resumoLiquidoMl() {
 
   const liquidoTotal = linhas.reduce((s, l) => s + l.lucroTotal, 0);
   const noPrejuizo = linhas.filter((l) => l.lucroTotal < 0).length;
+  // Média simples das margens (%) de cada produto — não ponderada por venda —
+  // pra dar uma noção rápida de "quantos % eu tô recebendo em média".
+  const pctMedia = linhas.length ? linhas.reduce((s, l) => s + l.lucroPct, 0) / linhas.length : null;
   return {
-    vendasTotais: r.vendas.unidades, pedidos: r.vendas.pedidos, linhas, liquidoTotal, noPrejuizo,
+    vendasTotais: r.vendas.unidades, pedidos: r.vendas.pedidos, linhas, liquidoTotal, noPrejuizo, pctMedia,
     semCustoCount: semCustoTitulos.length, semCustoTitulos, temAlgumAds, temAlgumAfiliado,
   };
 }
@@ -570,6 +573,7 @@ function blocoVisaoLiquidaMl(r) {
         cartaoNumero('Vendas', String(res.vendasTotais)),
         cartaoNumero('Pedidos', String(res.pedidos)),
         cartaoNumero('Líquido total', (res.liquidoTotal >= 0 ? '+ ' : '− ') + reais(Math.abs(res.liquidoTotal)), res.liquidoTotal >= 0 ? 'var(--success)' : 'var(--danger)'),
+        cartaoNumero('Porcentagem média', res.pctMedia != null ? `${(res.pctMedia * 100).toFixed(1).replace('.', ',')}%` : '—', res.pctMedia != null && res.pctMedia < 0 ? 'var(--danger)' : undefined),
         cartaoNumero('No prejuízo', `${res.noPrejuizo} de ${res.linhas.length}`, res.noPrejuizo > 0 ? 'var(--danger)' : 'var(--success)'),
         // Só aparece quando falta custo — sem isso, um anúncio vendendo bem
         // (tipo o saco de pó) some da conta acima sem nenhum aviso visível.
@@ -704,7 +708,7 @@ function celulaCustoMl(i) {
       attrs: { type: 'button', 'aria-label': 'Ver detalhamento completo do líquido de ' + i.titulo },
       on: { click: () => { estado.ui.detalheId = i.id; desenhar(); } },
       style: { color: lucro ? 'var(--success)' : 'var(--danger)', fontSize: '0.85rem', fontWeight: '600' },
-    }, `${lucro ? 'Lucro' : 'Prejuízo'} líquido: ${reais(Math.abs(c.margemUn))}`));
+    }, `${lucro ? 'Lucro' : 'Prejuízo'} líquido: ${reais(Math.abs(c.margemUn))} (${(c.margemPct * 100).toFixed(1).replace('.', ',')}%)`));
 }
 
 /** @param {ItemVendido} i */
