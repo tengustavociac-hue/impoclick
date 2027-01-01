@@ -176,7 +176,10 @@ export async function carregarCustos() {
     estado.erroCustos = r.erro;
     return;
   }
-  estado.custos = r.dados.custos || {};
+  // Mescla por cima do que já estava — nunca sobrescreve um custo que o
+  // usuário já tenha editado localmente enquanto essa busca ainda rodava
+  // (a tabela já aparece com o cache local antes dessa busca terminar).
+  estado.custos = { ...r.dados.custos, ...estado.custos };
   if (r.dados.impostoPct != null) estado.impostoPct = r.dados.impostoPct;
   desenhar();
 }

@@ -110,7 +110,9 @@ async function buscarCustos() {
   if (!db || typeof db.getAdsMargemDados !== 'function') return;
   const r = await db.getAdsMargemDados();
   if (r.erro) return;
-  estado.custos = r.dados.custos || {};
+  // Mescla por cima do que já estava — nunca sobrescreve um custo que o
+  // usuário já tenha editado localmente enquanto essa busca ainda rodava.
+  estado.custos = { ...r.dados.custos, ...estado.custos };
   if (r.dados.impostoPct != null) estado.impostoPct = r.dados.impostoPct;
   estado.custosCarregados = true;
 }
