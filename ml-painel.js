@@ -720,29 +720,31 @@ function celulaComissaoMl(i) {
 /** @param {Resumo} r @returns {ItemVendido[]} */
 function itensMargemMlFiltrados(r) {
   const termo = estado.ui.filtroMargem.trim().toLowerCase();
-  const limiar = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
+  const faixa = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
   return r.vendas.topItens.filter((i) => {
     if (termo && !((i.titulo || '').toLowerCase().includes(termo) || i.id.toLowerCase().includes(termo))) return false;
-    if (limiar != null) {
+    if (faixa) {
       const m = margemFinalPctMl(i);
-      if (m == null || m >= limiar) return false;
+      if (m == null) return false;
+      if (faixa.acima ? m < faixa.valor : m >= faixa.valor) return false;
     }
     return true;
   });
 }
 
-// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem
-// sem precisar rolar a lista toda nem calcular na cabeça — mesmo recorte nos
-// três painéis (ML, Amazon, Shopee). Usa a margem FINAL (já com Ads, quando
-// o anúncio tiver investimento — mesma conta do modal de detalhe).
+// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem, ou
+// quem está saudável (> 20%) — sem precisar rolar a lista toda nem calcular
+// na cabeça — mesmo recorte nos três painéis (ML, Amazon, Shopee). Usa a
+// margem FINAL (já com Ads, quando o anúncio tiver investimento — mesma
+// conta do modal de detalhe).
 const FAIXAS_MARGEM = /** @type {const} */ ([
   { value: '', label: 'Todos' },
-  { value: '20', label: '< 20%' },
+  { value: 'acima20', label: '> 20%' },
   { value: '10', label: '< 10%' },
   { value: 'prejuizo', label: 'Prejuízo' },
 ]);
-/** @type {Record<string, number>} */
-const LIMIAR_FAIXA_MARGEM = { 20: 0.20, 10: 0.10, prejuizo: 0 };
+/** @type {Record<string, { valor: number, acima?: boolean }>} */
+const LIMIAR_FAIXA_MARGEM = { acima20: { valor: 0.20, acima: true }, 10: { valor: 0.10 }, prejuizo: { valor: 0 } };
 
 /** @param {ItemVendido} i @returns {number | null} Margem líquida final (%) — mesma conta do modal de detalhe (já com Ads, quando houver). */
 function margemFinalPctMl(i) {

@@ -498,28 +498,30 @@ function derivarItensMargem() {
 /** @returns {ItemMargem[]} */
 function itensMargemFiltrados() {
   const termo = estado.ui.filtroMargem.trim().toLowerCase();
-  const limiar = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
+  const faixa = LIMIAR_FAIXA_MARGEM[estado.ui.faixaMargem];
   return estado.margem.itens.filter((it) => {
     if (termo && !(it.sku.toLowerCase().includes(termo) || (it.titulo || '').toLowerCase().includes(termo))) return false;
-    if (limiar != null) {
+    if (faixa) {
       const c = contaMargemItem(it);
-      if (!c || c.lucroPct >= limiar) return false;
+      if (!c) return false;
+      if (faixa.acima ? c.lucroPct < faixa.valor : c.lucroPct >= faixa.valor) return false;
     }
     return true;
   });
 }
 
-// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem
-// sem rolar a lista toda — mesmo recorte nos três painéis (ML, Amazon,
-// Shopee). Usa a margem FINAL (já com Ads, quando houver gasto rateado).
+// Botão rápido pra achar quem está vendendo com pouca (ou nenhuma) margem, ou
+// quem está saudável (> 20%) — sem rolar a lista toda — mesmo recorte nos
+// três painéis (ML, Amazon, Shopee). Usa a margem FINAL (já com Ads, quando
+// houver gasto rateado).
 const FAIXAS_MARGEM = /** @type {const} */ ([
   { value: '', label: 'Todos' },
-  { value: '20', label: '< 20%' },
+  { value: 'acima20', label: '> 20%' },
   { value: '10', label: '< 10%' },
   { value: 'prejuizo', label: 'Prejuízo' },
 ]);
-/** @type {Record<string, number>} */
-const LIMIAR_FAIXA_MARGEM = { 20: 0.20, 10: 0.10, prejuizo: 0 };
+/** @type {Record<string, { valor: number, acima?: boolean }>} */
+const LIMIAR_FAIXA_MARGEM = { acima20: { valor: 0.20, acima: true }, 10: { valor: 0.10 }, prejuizo: { valor: 0 } };
 
 function seletorFaixaMargem() {
   return SegmentedControl({
