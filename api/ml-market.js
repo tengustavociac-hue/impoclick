@@ -1873,7 +1873,13 @@ async function handleResumoCron(res) {
     const inicio = Date.now();
     const resultados = [];
     for (const profile of profiles || []) {
-        if (Date.now() - inicio > RESUMO_CRON_ORCAMENTO_GERAL_MS) {
+        // Reserva, ANTES de começar, o orçamento inteiro que esse usuário pode
+        // consumir (RESUMO_CRON_ORCAMENTO_MS) — checar só o tempo já gasto (sem
+        // olhar pra frente) deixava começar uma conta faltando pouco pra
+        // acabar a rodada, que aí rodava seu orçamento inteiro e estourava os
+        // 60s de verdade da function (derrubada pela Vercel no meio, sem nem
+        // salvar o progresso daquele lote).
+        if (Date.now() - inicio + RESUMO_CRON_ORCAMENTO_MS > RESUMO_CRON_ORCAMENTO_GERAL_MS) {
             resultados.push({ usuario: profile.id.slice(0, 8), status: 'pulado (tempo da rodada esgotado)' });
             continue;
         }
